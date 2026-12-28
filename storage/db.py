@@ -1,9 +1,31 @@
-import datetime,os
+import datetime
+import json
+import os
 from dotenv import load_dotenv
-from sqlalchemy import Column,Date,DateTime,Integer,MetaData,String,Table,Text,create_engine
+from langchain_core.messages import messages_from_dict, messages_to_dict
+from sqlalchemy import (
+    Column,
+    Date,
+    DateTime,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    Text,
+    create_engine,
+    desc,
+    func,
+    insert,
+    select,
+    update,
+)
+from schemas import RevisionCard
+
 load_dotenv()
-metadata=MetaData()
-_engine=None
+
+metadata = MetaData()
+_engine = None
+
 revision_cards = Table(
     "revision_cards",
     metadata,
@@ -35,9 +57,8 @@ chat_sessions = Table(
     Column("verdict", String(50), nullable=False, default="Wrong Answer"),
     Column("hint_level", Integer, nullable=False, default=1),
     Column("messages_json", Text, nullable=False),
-    Column("updated_at", DateTime, nullable=False, default=datetime.datetime.utcnow)
-)   
-
+    Column("updated_at", DateTime, nullable=False, default=datetime.datetime.utcnow),
+)
 
 
 def _resolve_database_url() -> str:
@@ -54,6 +75,7 @@ def _resolve_database_url() -> str:
         url = url.replace("postgresql://", "postgresql+psycopg://", 1)
     return url
 
+
 def get_engine():
     global _engine
     if _engine is None:
@@ -62,33 +84,14 @@ def get_engine():
     return _engine
 
 
-
-
 def get_db_label() -> str:
     url = _resolve_database_url()
     return "SQLite" if url.startswith("sqlite") else "Neon Postgres"
 
+
 def init_db() -> None:
     metadata.create_all(get_engine())
 
-
-from sqlalchemy import (
-    Column,
-    Date,
-    DateTime,
-    Integer,
-    MetaData,
-    String,
-    Table,
-    Text,
-    create_engine,
-    desc,
-    func,
-    insert,
-    select,
-    update
-)
-from schemas import RevisionCard
 
 def save_card(workspace_id: str, card: RevisionCard, due_today: bool = False) -> int:
     today = datetime.date.today()
@@ -107,6 +110,7 @@ def save_card(workspace_id: str, card: RevisionCard, due_today: bool = False) ->
         )
         result = conn.execute(stmt)
         return result.inserted_primary_key[0]
+
 
 def seed_demo_workspace(workspace_id: str = "demo") -> None:
     with get_engine().connect() as conn:
@@ -147,7 +151,14 @@ def seed_demo_workspace(workspace_id: str = "demo") -> None:
     for card in starter_cards:
         save_card(workspace_id, card, due_today=True)
 
-def get_cards(workspace_id: str,due_only: bool = False,topic: str = "All",bug_category: str = "All",search: str = "",) -> list[dict]:
+
+def get_cards(
+    workspace_id: str,
+    due_only: bool = False,
+    topic: str = "All",
+    bug_category: str = "All",
+    search: str = "",
+) -> list[dict]:
     stmt = select(revision_cards).where(revision_cards.c.workspace_id == workspace_id)
 
     if due_only:
@@ -172,7 +183,8 @@ def get_cards(workspace_id: str,due_only: bool = False,topic: str = "All",bug_ca
     with get_engine().connect() as conn:
         rows = conn.execute(stmt).mappings().all()
         return [dict(r) for r in rows]
-     
+
+
 def get_vault_stats(workspace_id: str) -> dict:
     today = datetime.date.today()
 
@@ -209,6 +221,7 @@ def get_vault_stats(workspace_id: str) -> dict:
         "top_bug": top_bug,
     }
 
+
 def update_review_schedule(card_id: int, rating: str) -> datetime.date:
     with get_engine().begin() as conn:
         current_interval = conn.execute(
@@ -236,4 +249,118 @@ def update_review_schedule(card_id: int, rating: str) -> datetime.date:
         )
 
     return next_date
-    
+
+
+def save_session(
+    workspace_id: str,
+    title: str,
+    language: str,
+    code_snippet: str,
+    constraints: str,
+    verdict: str,
+    hint_level: int,
+    messages: list,
+    session_id: int | None = None,
+) -> int:
+    now = datetime.datetime.utcnow()
+    messages_json = json.dumps(messages_to_dict(messages))
+
+    with get_engine().begin() as conn:
+        if session_id is not None:
+            conn.execute(
+                update(chat_sessions)
+                .where(
+                    chat_sessions.c.id == session_id,
+                    chat_sessions.c.workspace_id == workspace_id,
+                )
+                .values(
+                    title=title,
+                    language=language,
+                    code_snippet=code_snippet,
+                    constraints=constraints,
+                    verdict=verdict,
+                    hint_level=hint_level,
+                    messages_json=messages_json,
+                    updated_at=now,
+                )
+            )
+            return session_id
+
+        result = conn.execute(
+            insert(chat_sessions).values(
+                workspace_id=workspace_id,
+                title=title,
+                language=language,
+                code_snippet=code_snippet,
+                constraints=constraints,
+                verdict=verdict,
+                hint_level=hint_level,
+                messages_json=messages_json,
+                updated_at=now,
+            )
+        )
+        return result.inserted_primary_key[0]
+
+
+def list_sessions(workspace_id: str, limit: int = 20) -> list[dict]:
+    stmt = (
+        select(
+            chat_sessions.c.id,
+            chat_sessions.c.title,
+            chat_sessions.c.language,
+            chat_sessions.c.verdict,
+            chat_sessions.c.hint_level,
+            chat_sessions.c.updated_at,
+        )
+        .where(chat_sessions.c.workspace_id == workspace_id)
+        .order_by(chat_sessions.c.updated_at.desc(), chat_sessions.c.id.desc())
+        .limit(limit)
+    )
+
+    with get_engine().connect() as conn:
+        rows = conn.execute(stmt).mappings().all()
+        return [dict(r) for r in rows]
+
+
+def load_session(session_id: int) -> dict | None:
+    stmt = select(chat_sessions).where(chat_sessions.c.id == session_id)
+
+    with get_engine().connect() as conn:
+        row = conn.execute(stmt).mappings().first()
+
+    if row is None:
+        return None
+
+    data = dict(row)
+    data["messages"] = messages_from_dict(json.loads(data["messages_json"]))
+    return data
+
+
+def export_cards_markdown(workspace_id: str) -> str:
+    cards = get_cards(workspace_id)
+    if not cards:
+        return "# HintForge Revision Vault\n\nNo revision cards saved yet.\n"
+
+    lang_map = {
+        "C++": "cpp",
+        "C": "c",
+        "Python": "python",
+    }
+
+    sections = [f"# HintForge Revision Vault ({workspace_id})\n"]
+
+    for card in cards:
+        fence = lang_map.get(card["language"], "")
+        block = (
+            f"## {card['problem_title']}\n"
+            f"- **Topic:** {card['topic']} | **Bug:** {card['bug_category']} | **Language:** {card['language']}\n"
+            f"- **Next Review:** {card['next_review_date']} (interval: {card['interval_days']}d)\n"
+            f"- **Rule:** {card['one_line_rule']}\n"
+            f"- **Killer Test Case:** `{card['killer_test_case']}`\n"
+            f"- **Complexity:** {card['complexity_note']}\n\n"
+            f"**Buggy Snippet**\n```{fence}\n{card['buggy_snippet']}\n```\n\n"
+            f"**Fixed Snippet**\n```{fence}\n{card['fixed_snippet']}\n```\n"
+        )
+        sections.append(block)
+
+    return "\n---\n\n".join(sections)
