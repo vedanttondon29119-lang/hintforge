@@ -72,5 +72,168 @@ def init_db() -> None:
     metadata.create_all(get_engine())
 
 
+from sqlalchemy import (
+    Column,
+    Date,
+    DateTime,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    Text,
+    create_engine,
+    desc,
+    func,
+    insert,
+    select,
+    update
+)
+from schemas import RevisionCard
 
+def save_card(workspace_id: str, card: RevisionCard, due_today: bool = False) -> int:
+    today = datetime.date.today()
+    if due_today:
+        next_date = today
+    else:
+        next_date = today + datetime.timedelta(days=1)
 
+    with get_engine().begin() as conn:
+        stmt = insert(revision_cards).values(
+            workspace_id=workspace_id,
+            **card.model_dump(),
+            interval_days=1,
+            next_review_date=next_date,
+            created_at=datetime.datetime.utcnow(),
+        )
+        result = conn.execute(stmt)
+        return result.inserted_primary_key[0]
+
+def seed_demo_workspace(workspace_id: str = "demo") -> None:
+    with get_engine().connect() as conn:
+        count = conn.execute(
+            select(func.count())
+            .select_from(revision_cards)
+            .where(revision_cards.c.workspace_id == workspace_id)
+        ).scalar_one()
+
+    if count > 0:
+        return
+
+    starter_cards = [
+        RevisionCard(
+            problem_title="Upper Bound Binary Search",
+            topic="Binary Search",
+            bug_category="Infinite Loop",
+            language="C++",
+            buggy_snippet="while (l < r) {\n    int mid = l + (r - l) / 2;\n    if (ok(mid)) l = mid;\n    else r = mid - 1;\n}",
+            fixed_snippet="while (l < r) {\n    int mid = l + (r - l + 1) / 2;\n    if (ok(mid)) l = mid;\n    else r = mid - 1;\n}",
+            killer_test_case="l = 0, r = 1, ok(0) = true, ok(1) = false",
+            one_line_rule="When assigning l = mid, bias mid upward with (l + r + 1) / 2 to avoid getting stuck at l.",
+            complexity_note="O(log N) time, O(1) space",
+        ),
+        RevisionCard(
+            problem_title="Fast & Slow Pointer Cycle Detection",
+            topic="Linked List",
+            bug_category="Segfault / Pointer",
+            language="C",
+            buggy_snippet="while (fast->next != NULL) {\n    slow = slow->next;\n    fast = fast->next->next;\n}",
+            fixed_snippet="while (fast != NULL && fast->next != NULL) {\n    slow = slow->next;\n    fast = fast->next->next;\n}",
+            killer_test_case="Even-length list: 1 -> 2 -> NULL (fast becomes NULL before checking fast->next)",
+            one_line_rule="Always check fast != NULL before dereferencing fast->next in two-step pointer loops.",
+            complexity_note="O(N) time, O(1) space",
+        ),
+    ]
+
+    for card in starter_cards:
+        save_card(workspace_id, card, due_today=True)
+
+def get_cards(workspace_id: str,due_only: bool = False,topic: str = "All",bug_category: str = "All",search: str = "",) -> list[dict]:
+    stmt = select(revision_cards).where(revision_cards.c.workspace_id == workspace_id)
+
+    if due_only:
+        stmt = stmt.where(revision_cards.c.next_review_date <= datetime.date.today())
+    if topic and topic != "All":
+        stmt = stmt.where(revision_cards.c.topic == topic)
+    if bug_category and bug_category != "All":
+        stmt = stmt.where(revision_cards.c.bug_category == bug_category)
+    if search.strip():
+        pattern = f"%{search.strip()}%"
+        stmt = stmt.where(
+            revision_cards.c.problem_title.ilike(pattern)
+            | revision_cards.c.one_line_rule.ilike(pattern)
+            | revision_cards.c.topic.ilike(pattern)
+        )
+
+    stmt = stmt.order_by(
+        revision_cards.c.next_review_date.asc(),
+        revision_cards.c.id.desc(),
+    )
+
+    with get_engine().connect() as conn:
+        rows = conn.execute(stmt).mappings().all()
+        return [dict(r) for r in rows]
+     
+def get_vault_stats(workspace_id: str) -> dict:
+    today = datetime.date.today()
+
+    with get_engine().connect() as conn:
+        total = conn.execute(
+            select(func.count())
+            .select_from(revision_cards)
+            .where(revision_cards.c.workspace_id == workspace_id)
+        ).scalar_one()
+
+        due_today = conn.execute(
+            select(func.count())
+            .select_from(revision_cards)
+            .where(revision_cards.c.workspace_id == workspace_id)
+            .where(revision_cards.c.next_review_date <= today)
+        ).scalar_one()
+
+        top_row = conn.execute(
+            select(revision_cards.c.bug_category, func.count().label("cnt"))
+            .where(revision_cards.c.workspace_id == workspace_id)
+            .group_by(revision_cards.c.bug_category)
+            .order_by(desc("cnt"))
+            .limit(1)
+        ).first()
+
+    if top_row:
+        top_bug = (top_row[0], top_row[1])
+    else:
+        top_bug = ("None yet", 0)
+
+    return {
+        "due_today": due_today,
+        "total": total,
+        "top_bug": top_bug,
+    }
+
+def update_review_schedule(card_id: int, rating: str) -> datetime.date:
+    with get_engine().begin() as conn:
+        current_interval = conn.execute(
+            select(revision_cards.c.interval_days).where(revision_cards.c.id == card_id)
+        ).scalar_one()
+
+        if rating == "forgot":
+            new_interval = 1
+        elif rating == "shaky":
+            new_interval = 3
+        else:
+            if current_interval < 7:
+                new_interval = 7
+            elif current_interval < 14:
+                new_interval = 14
+            else:
+                new_interval = 30
+
+        next_date = datetime.date.today() + datetime.timedelta(days=new_interval)
+
+        conn.execute(
+            update(revision_cards)
+            .where(revision_cards.c.id == card_id)
+            .values(interval_days=new_interval, next_review_date=next_date)
+        )
+
+    return next_date
+    
