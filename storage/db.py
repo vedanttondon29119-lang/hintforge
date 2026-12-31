@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 
 from dotenv import load_dotenv
 from langchain_core.messages import AIMessage, HumanMessage
@@ -33,7 +34,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.exc import IntegrityError, OperationalError
 
-from schemas import RevisionCard, normalize_card_dict
+from schemas import RevisionCard, normalize_card_dict, normalize_language
 
 load_dotenv()
 
@@ -41,6 +42,18 @@ IS_PROD = os.getenv("ENV", "dev").strip().lower() == "production"
 MAX_SESSIONS_PER_WORKSPACE = 100
 MAX_CARDS_PER_WORKSPACE = 300
 MAX_STORED_MESSAGES = 60
+
+
+def _parse_day_offset() -> int:
+    raw = os.getenv("DAY_OFFSET_MINUTES", "330").strip()
+    try:
+        return max(-720, min(840, int(raw)))
+    except ValueError:
+        return 330
+
+
+# Day boundary for daily quotas and review schedules. 330 = IST (UTC+5:30).
+DAY_OFFSET_MINUTES = _parse_day_offset()
 
 
 def _resolve_db_url() -> tuple[str, bool]:
@@ -116,6 +129,8 @@ chat_sessions = Table(
     Column("constraints", String(255), nullable=False, default=""),
     Column("problem_statement", Text, nullable=False, default=""),
     Column("code_snippet", Text, nullable=False, default=""),
+    Column("first_code", Text, nullable=False, default=""),
+    Column("l3_code", Text, nullable=False, default=""),
     Column("test_cases_json", Text, nullable=False, default="[]"),
     Column("hint_level", Integer, nullable=False, default=1),
     Column("messages_json", Text, nullable=False, default="[]"),
@@ -158,7 +173,15 @@ def utc_now() -> datetime:
 
 
 def utc_today() -> date:
-    return utc_now().date()
+    """App calendar date: UTC shifted by DAY_OFFSET_MINUTES (default IST, UTC+5:30)."""
+    return (utc_now() + timedelta(minutes=DAY_OFFSET_MINUTES)).date()
+
+
+def seconds_until_reset() -> int:
+    """Seconds until next midnight in the configured DAY_OFFSET_MINUTES timezone."""
+    shifted = utc_now() + timedelta(minutes=DAY_OFFSET_MINUTES)
+    next_day = (shifted + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return max(0, int((next_day - shifted).total_seconds()))
 
 
 def _as_utc(dt: datetime | None) -> datetime | None:
@@ -179,6 +202,8 @@ def init_db() -> None:
         migrations = [
             ("problem_statement", "TEXT NOT NULL DEFAULT ''"),
             ("test_cases_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("first_code", "TEXT NOT NULL DEFAULT ''"),
+            ("l3_code", "TEXT NOT NULL DEFAULT ''"),
         ]
         for col_name, col_def in migrations:
             if col_name not in existing:
@@ -210,8 +235,6 @@ def consume_rate_limit(
     for _attempt in range(2):
         try:
             with engine.begin() as conn:
-                # A no-op write first: takes the row lock (Postgres) or write lock (SQLite),
-                # so the read below cannot be stale when two requests arrive together.
                 conn.execute(
                     update(rate_limits)
                     .where(rate_limits.c.bucket_key == bucket_key)
@@ -224,16 +247,18 @@ def consume_rate_limit(
                             bucket_key=bucket_key, window_start=now, count=1, last_at=now
                         )
                     )
-                    return True, "", {"used": 1, "limit": max_requests, "remaining": max(0, max_requests - 1)}
+                    return True, "", {"used": 1, "limit": max_requests, "remaining": max(0, max_requests - 1), "resets_in_seconds": window_seconds}
 
                 win_start = _as_utc(row["window_start"])
                 last_at = _as_utc(row["last_at"])
-                expired = (now - win_start).total_seconds() >= window_seconds
+                elapsed = (now - win_start).total_seconds()
+                expired = elapsed >= window_seconds
+                rem_sec = max(0, int(window_seconds - elapsed)) if not expired else window_seconds
 
                 if not expired and cooldown_seconds > 0 and (now - last_at).total_seconds() < cooldown_seconds:
                     used = row["count"]
                     return False, f"Slow down — wait {cooldown_seconds}s between requests.", {
-                        "used": used, "limit": max_requests, "remaining": max(0, max_requests - used),
+                        "used": used, "limit": max_requests, "remaining": max(0, max_requests - used), "resets_in_seconds": rem_sec,
                     }
 
                 if expired:
@@ -242,11 +267,11 @@ def consume_rate_limit(
                         .where(rate_limits.c.bucket_key == bucket_key)
                         .values(window_start=now, count=1, last_at=now)
                     )
-                    return True, "", {"used": 1, "limit": max_requests, "remaining": max(0, max_requests - 1)}
+                    return True, "", {"used": 1, "limit": max_requests, "remaining": max(0, max_requests - 1), "resets_in_seconds": window_seconds}
 
                 if row["count"] >= max_requests:
                     return False, "Rate limit reached. Please try again later.", {
-                        "used": row["count"], "limit": max_requests, "remaining": 0,
+                        "used": row["count"], "limit": max_requests, "remaining": 0, "resets_in_seconds": rem_sec,
                     }
 
                 new_count = row["count"] + 1
@@ -255,20 +280,28 @@ def consume_rate_limit(
                     .where(rate_limits.c.bucket_key == bucket_key)
                     .values(count=new_count, last_at=now)
                 )
-                return True, "", {"used": new_count, "limit": max_requests, "remaining": max(0, max_requests - new_count)}
+                return True, "", {"used": new_count, "limit": max_requests, "remaining": max(0, max_requests - new_count), "resets_in_seconds": rem_sec}
         except IntegrityError:
             continue
-    return False, "Rate limit busy. Please retry.", {"used": max_requests, "limit": max_requests, "remaining": 0}
+    return False, "Rate limit busy. Please retry.", {"used": max_requests, "limit": max_requests, "remaining": 0, "resets_in_seconds": window_seconds}
 
 
 def get_rate_limit_status(bucket_key: str, max_requests: int, window_seconds: int) -> dict:
     now = utc_now()
     with engine.connect() as conn:
         row = conn.execute(select(rate_limits).where(rate_limits.c.bucket_key == bucket_key)).mappings().first()
-    if not row or (now - _as_utc(row["window_start"])).total_seconds() >= window_seconds:
-        return {"used": 0, "limit": max_requests, "remaining": max_requests}
+    if not row:
+        return {"used": 0, "limit": max_requests, "remaining": max_requests, "resets_in_seconds": window_seconds}
+    elapsed = (now - _as_utc(row["window_start"])).total_seconds()
+    if elapsed >= window_seconds:
+        return {"used": 0, "limit": max_requests, "remaining": max_requests, "resets_in_seconds": window_seconds}
     used = row["count"]
-    return {"used": used, "limit": max_requests, "remaining": max(0, max_requests - used)}
+    return {
+        "used": used,
+        "limit": max_requests,
+        "remaining": max(0, max_requests - used),
+        "resets_in_seconds": max(0, int(window_seconds - elapsed)),
+    }
 
 
 def refund_rate_limit(bucket_key: str) -> None:
@@ -291,13 +324,36 @@ def purge_expired_demo_workspaces(max_age_hours: int = 24) -> None:
     with engine.begin() as conn:
         conn.execute(
             delete(chat_sessions).where(
-                and_(chat_sessions.c.workspace_id.like("demo_%"), chat_sessions.c.updated_at < cutoff)
+                and_(
+                    chat_sessions.c.workspace_id.like("demo\\_%", escape="\\"),
+                    chat_sessions.c.updated_at < cutoff,
+                )
             )
         )
         conn.execute(
             delete(revision_cards).where(
-                and_(revision_cards.c.workspace_id.like("demo_%"), revision_cards.c.created_at < cutoff)
+                and_(
+                    revision_cards.c.workspace_id.like("demo\\_%", escape="\\"),
+                    revision_cards.c.created_at < cutoff,
+                )
             )
+        )
+
+
+def migrate_demo_workspace(demo_ws: str, new_ws: str) -> None:
+    """Move sessions and revision cards from a demo sandbox to a newly registered account."""
+    if not demo_ws.startswith("demo_") or not new_ws.startswith("u_"):
+        return
+    with engine.begin() as conn:
+        conn.execute(
+            update(chat_sessions)
+            .where(chat_sessions.c.workspace_id == demo_ws)
+            .values(workspace_id=new_ws)
+        )
+        conn.execute(
+            update(revision_cards)
+            .where(revision_cards.c.workspace_id == demo_ws)
+            .values(workspace_id=new_ws)
         )
 
 
@@ -349,10 +405,11 @@ def get_quota_status(
     if is_demo:
         return get_rate_limit_status(demo_bucket, demo_limit, 86400)
     user = get_user_by_id(user_id)
+    resets = seconds_until_reset()
     if not user:
-        return {"used": 0, "limit": daily_limit, "remaining": daily_limit}
+        return {"used": 0, "limit": daily_limit, "remaining": daily_limit, "resets_in_seconds": resets}
     used = user["daily_requests"] if user["last_request_date"] == utc_today() else 0
-    return {"used": used, "limit": daily_limit, "remaining": max(0, daily_limit - used)}
+    return {"used": used, "limit": daily_limit, "remaining": max(0, daily_limit - used), "resets_in_seconds": resets}
 
 
 def check_and_consume_quota(
@@ -369,6 +426,7 @@ def check_and_consume_quota(
     today = utc_today()
     now = utc_now()
     cooldown_cutoff = now - timedelta(seconds=cooldown_sec)
+    resets = seconds_until_reset()
 
     with engine.begin() as conn:
         res = conn.execute(
@@ -396,16 +454,17 @@ def check_and_consume_quota(
         row = conn.execute(select(users).where(users.c.id == user_id)).mappings().first()
 
     if not row:
-        return False, "User not found.", {"used": 0, "limit": daily_limit, "remaining": 0}
+        return False, "User not found.", {"used": 0, "limit": daily_limit, "remaining": 0, "resets_in_seconds": resets}
 
     used = row["daily_requests"] if row["last_request_date"] == today else 0
-    quota = {"used": used, "limit": daily_limit, "remaining": max(0, daily_limit - used)}
+    quota = {"used": used, "limit": daily_limit, "remaining": max(0, daily_limit - used), "resets_in_seconds": resets}
 
     if res.rowcount == 0:
         last_at = _as_utc(row["last_request_at"])
         if last_at and (now - last_at).total_seconds() < cooldown_sec:
             return False, f"Please wait {cooldown_sec}s before sending another prompt.", quota
-        return False, f"Daily limit reached ({daily_limit}/{daily_limit}). Add your own Gemini key in Settings or try tomorrow.", quota
+        hrs, mins = divmod(resets // 60, 60)
+        return False, f"Daily limit reached ({daily_limit}/{daily_limit}). Resets in {hrs}h {mins}m, or add your Gemini key in Settings.", quota
 
     return True, "", quota
 
@@ -463,6 +522,7 @@ def save_session(
     test_cases: list[dict] | None = None,
 ) -> int:
     now = utc_now()
+    clean_lang = normalize_language(language)
     msg_json = _serialize_messages(messages)
     tc_json = json.dumps(test_cases if test_cases is not None else [])
 
@@ -473,11 +533,19 @@ def save_session(
                 .where(and_(chat_sessions.c.id == session_id, chat_sessions.c.workspace_id == workspace_id))
                 .values(
                     title=title,
-                    language=language,
+                    language=clean_lang,
                     verdict=verdict,
                     constraints=constraints,
                     problem_statement=problem_statement,
                     code_snippet=code_snippet,
+                    first_code=case(
+                        (chat_sessions.c.first_code == "", code_snippet),
+                        else_=chat_sessions.c.first_code,
+                    ),
+                    l3_code=case(
+                        (and_(chat_sessions.c.l3_code == "", hint_level >= 3), code_snippet),
+                        else_=chat_sessions.c.l3_code,
+                    ),
                     test_cases_json=tc_json,
                     hint_level=hint_level,
                     messages_json=msg_json,
@@ -497,11 +565,13 @@ def save_session(
             chat_sessions.insert().values(
                 workspace_id=workspace_id,
                 title=title,
-                language=language,
+                language=clean_lang,
                 verdict=verdict,
                 constraints=constraints,
                 problem_statement=problem_statement,
                 code_snippet=code_snippet,
+                first_code=code_snippet,
+                l3_code=code_snippet if hint_level >= 3 else "",
                 test_cases_json=tc_json,
                 hint_level=hint_level,
                 messages_json=msg_json,
@@ -509,6 +579,36 @@ def save_session(
             )
         )
         return res.inserted_primary_key[0]
+
+
+def update_session_workspace(
+    workspace_id: str,
+    session_id: int,
+    title: str,
+    language: str,
+    verdict: str,
+    constraints: str,
+    problem_statement: str,
+    code_snippet: str,
+    test_cases: list[dict],
+) -> bool:
+    """Save workspace edits (title, code, tests) without consuming AI quota."""
+    with engine.begin() as conn:
+        res = conn.execute(
+            update(chat_sessions)
+            .where(and_(chat_sessions.c.id == session_id, chat_sessions.c.workspace_id == workspace_id))
+            .values(
+                title=title,
+                language=normalize_language(language),
+                verdict=verdict,
+                constraints=constraints,
+                problem_statement=problem_statement,
+                code_snippet=code_snippet,
+                test_cases_json=json.dumps(test_cases),
+                updated_at=utc_now(),
+            )
+        )
+    return res.rowcount > 0
 
 
 def replace_session_messages(workspace_id: str, session_id: int, expected: list, messages: list) -> bool:
@@ -528,6 +628,47 @@ def replace_session_messages(workspace_id: str, session_id: int, expected: list,
     return res.rowcount > 0
 
 
+def rollback_session_turn(
+    workspace_id: str,
+    session_id: int,
+    expected: list,
+    prior_messages: list,
+    prior_hint_level: int,
+    delete_if_empty: bool = False,
+) -> bool:
+    """Compare-and-swap rollback when a stream fails or cancels before producing any output."""
+    expected_json = _serialize_messages(expected)
+    with engine.begin() as conn:
+        if delete_if_empty and not prior_messages:
+            res = conn.execute(
+                delete(chat_sessions).where(
+                    and_(
+                        chat_sessions.c.id == session_id,
+                        chat_sessions.c.workspace_id == workspace_id,
+                        chat_sessions.c.messages_json == expected_json,
+                    )
+                )
+            )
+            return res.rowcount > 0
+
+        res = conn.execute(
+            update(chat_sessions)
+            .where(
+                and_(
+                    chat_sessions.c.id == session_id,
+                    chat_sessions.c.workspace_id == workspace_id,
+                    chat_sessions.c.messages_json == expected_json,
+                )
+            )
+            .values(
+                messages_json=_serialize_messages(prior_messages),
+                hint_level=max(1, prior_hint_level),
+                updated_at=utc_now(),
+            )
+        )
+    return res.rowcount > 0
+
+
 def list_sessions(workspace_id: str, limit: int = 25) -> list[dict]:
     with engine.connect() as conn:
         rows = conn.execute(
@@ -542,7 +683,12 @@ def list_sessions(workspace_id: str, limit: int = 25) -> list[dict]:
             .order_by(chat_sessions.c.updated_at.desc())
             .limit(limit)
         ).mappings().all()
-    return [dict(r) for r in rows]
+    out = []
+    for r in rows:
+        item = dict(r)
+        item["language"] = normalize_language(item.get("language"))
+        out.append(item)
+    return out
 
 
 def load_session(workspace_id: str, session_id: int) -> dict | None:
@@ -555,6 +701,9 @@ def load_session(workspace_id: str, session_id: int) -> dict | None:
     if not row:
         return None
     data = dict(row)
+    data["language"] = normalize_language(data.get("language"))
+    data["first_code"] = data.get("first_code") or data.get("code_snippet") or ""
+    data["l3_code"] = data.get("l3_code") or ""
     data["messages"] = _deserialize_messages(data.pop("messages_json", "[]"))
     try:
         data["test_cases"] = json.loads(data.pop("test_cases_json", "[]") or "[]")
@@ -603,13 +752,13 @@ def save_card(workspace_id: str, card: RevisionCard, due_today: bool = False) ->
         return res.inserted_primary_key[0]
 
 
-def seed_demo_workspace(workspace_id: str) -> None:
+def seed_demo_workspace(workspace_id: str) -> int:
     with engine.connect() as conn:
         existing = conn.execute(
             select(func.count()).select_from(revision_cards).where(revision_cards.c.workspace_id == workspace_id)
         ).scalar_one()
     if existing > 0:
-        return
+        return 0
     starter = [
         RevisionCard(
             problem_title="Upper Bound Binary Search",
@@ -636,6 +785,7 @@ def seed_demo_workspace(workspace_id: str) -> None:
     ]
     for card in starter:
         save_card(workspace_id, card, due_today=True)
+    return len(starter)
 
 
 def get_cards(
@@ -749,10 +899,14 @@ def get_bug_analytics(workspace_id: str) -> dict:
     lang_counts = Counter(c["language"] for c in cards)
 
     top_bug = bug_counts.most_common(1)[0][0] if bug_counts else None
-    top_topic = topic_counts.most_common(1)[0][0] if topic_counts else None
+    top_topic_for_bug = None
+    if top_bug:
+        joint_topics = Counter(c["topic"] for c in cards if c["bug_category"] == top_bug)
+        top_topic_for_bug = joint_topics.most_common(1)[0][0] if joint_topics else None
+
     focus_tip = (
-        f"Your #1 recurring trap is {top_bug} (most often in {top_topic}). Dry-run boundary values before submitting."
-        if top_bug and top_topic
+        f"Your #1 recurring trap is {top_bug} (most often in {top_topic_for_bug}). Dry-run boundary values before submitting."
+        if top_bug and top_topic_for_bug
         else "Save Revision Cards after debugging sessions to unlock personalized bug pattern insights."
     )
     return {
@@ -769,6 +923,13 @@ def _csv_safe(val: str) -> str:
     if val and val[0] in ("=", "+", "-", "@", "\t", "\r"):
         return "'" + val
     return val
+
+
+def _md_fence(code: str, lang: str) -> str:
+    tag = "python" if lang == "Python" else "cpp"
+    runs = [len(m.group(0)) for m in re.finditer(r"`+", code or "")]
+    fence = "`" * max(3, (max(runs) + 1) if runs else 3)
+    return f"{fence}{tag}\n{code}\n{fence}"
 
 
 def export_cards_csv(workspace_id: str) -> str:
@@ -797,12 +958,29 @@ def export_cards_markdown(workspace_id: str) -> str:
     cards = get_cards(workspace_id)
     lines = [f"# HintForge Revision Vault ({workspace_id})\n"]
     for c in cards:
+        buggy_block = _md_fence(c["buggy_snippet"], c["language"])
+        fixed_block = _md_fence(c["fixed_snippet"], c["language"])
         lines.append(
             f"## {c['problem_title']} ({c['topic']} · {c['bug_category']} · {c['language']})\n"
             f"- **Rule:** {c['one_line_rule']}\n"
             f"- **Killer Case:** `{c['killer_test_case']}`\n"
             f"- **Complexity:** {c['complexity_note'] or 'N/A'}\n\n"
-            f"### Buggy\n```\n{c['buggy_snippet']}\n```\n"
-            f"### Fixed\n```\n{c['fixed_snippet']}\n```\n---\n"
+            f"### Buggy\n{buggy_block}\n"
+            f"### Fixed\n{fixed_block}\n---\n"
         )
     return "\n".join(lines)
+
+
+def delete_account(user_id: int) -> None:
+    ws = f"u_{user_id}"
+    with engine.begin() as conn:
+        conn.execute(delete(chat_sessions).where(chat_sessions.c.workspace_id == ws))
+        conn.execute(delete(revision_cards).where(revision_cards.c.workspace_id == ws))
+        conn.execute(
+            delete(rate_limits).where(
+                rate_limits.c.bucket_key.in_(
+                    [f"run:{ws}", f"byok_cd:{ws}", f"import:{ws}", f"auth_delete:{user_id}"]
+                )
+            )
+        )
+        conn.execute(delete(users).where(users.c.id == user_id))
