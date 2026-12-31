@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HintForge — Socratic Debugging IDE (C++ &amp; Python)</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/styles/tokyo-night-dark.min.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=8" />
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/ace/1.45.2/ace.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/marked@18.4.5/lib/marked.umd.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js"></script>
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/highlight.min.js"></script>
+  <script defer src="/static/app.js?v=14"></script>
+</head>
+<body>
+  <!-- Cold-Start Boot Loader -->
+  <div id="boot-loader" class="boot-loader">
+    <div class="boot-spinner"></div>
+    <p id="boot-loader-msg">Connecting to HintForge&hellip;</p>
+  </div>
+
+  <!-- Auth Overlay -->
+  <div id="auth-overlay" class="auth-overlay hidden">
+    <div class="auth-glow"></div>
+    <div class="auth-card">
+      <div class="auth-brand">
+        <div class="brand-mark">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+        </div>
+        <div>
+          <h1>HintForge</h1>
+          <p>Socratic Debugging IDE &amp; Revision Vault &middot; C++ &amp; Python</p>
+        </div>
+      </div>
+
+      <div class="auth-tabs" role="tablist">
+        <button id="tab-login" class="auth-tab active" type="button">Sign In</button>
+        <button id="tab-register" class="auth-tab" type="button">Create Account</button>
+      </div>
+
+      <form id="auth-form" class="auth-form">
+        <div id="auth-username-wrap" class="field hidden">
+          <label for="auth-username">Username</label>
+          <input id="auth-username" type="text" maxlength="40" placeholder="e.g., vedant_cp" autocomplete="username" />
+        </div>
+        <div class="field">
+          <label for="auth-email">Email</label>
+          <input id="auth-email" type="email" placeholder="you@domain.com" required autocomplete="email" />
+        </div>
+        <div class="field">
+          <label for="auth-password">Password</label>
+          <input id="auth-password" type="password" maxlength="128" placeholder="Minimum 8 characters" required autocomplete="current-password" />
+        </div>
+        <label id="auth-keep-demo-wrap" class="toggle-inline hidden">
+          <input id="auth-keep-demo" type="checkbox" checked />
+          <span>Keep my current demo sessions &amp; cards</span>
+        </label>
+        <p id="auth-error" class="form-error hidden"></p>
+        <button id="auth-submit" class="btn btn-primary btn-full" type="submit">Sign In</button>
+      </form>
+
+      <div class="auth-divider"><span>instant access</span></div>
+      <button id="btn-demo-login" class="btn btn-demo btn-full" type="button">
+        <span>Try Demo Sandbox</span>
+        <span class="btn-sub">Isolated workspace &middot; No signup</span>
+      </button>
+    </div>
+  </div>
+
+  <!-- Main IDE Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <!-- Top Navbar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="btn-toggle-sidebar" class="icon-btn" title="Toggle sessions sidebar" aria-label="Toggle sidebar">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+        </button>
+
+        <div class="brand-inline">
+          <div class="brand-mark sm">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+          </div>
+          <span class="brand-name">HintForge</span>
+        </div>
+
+        <nav class="nav-tabs" aria-label="Main views">
+          <button class="nav-tab active" data-view="coach">Debug Coach</button>
+          <button class="nav-tab" data-view="vault">
+            Revision Vault <span id="nav-due-badge" class="pill-count hidden">0</span>
+          </button>
+          <button class="nav-tab" data-view="analytics">Analytics</button>
+        </nav>
+      </div>
+
+      <div class="topbar-right">
+        <button id="btn-stopwatch" class="stopwatch-pill" type="button" title="Practice Stopwatch: Click to Start/Pause · Double-click to Reset">00:00</button>
+        <select id="drill-picker" class="select-compact" title="Load an optional example problem">
+          <option value="">Examples...</option>
+        </select>
+        <span id="quota-pill" class="quota-pill" title="Daily AI hints remaining">-- / --</span>
+        <button id="btn-settings" class="icon-btn" title="Settings &amp; Export" aria-label="Settings">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
+        <div class="user-menu">
+          <span id="user-pill" class="user-pill">demo</span>
+          <button id="btn-logout" class="btn btn-ghost btn-xs">Logout</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- VIEW 1: DEBUG COACH -->
+    <main id="view-coach" class="view-coach">
+      <aside id="sidebar" class="sidebar">
+        <button id="btn-new-session" class="btn btn-primary btn-full">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          New Session
+        </button>
+        <div class="sidebar-label">HISTORY</div>
+        <input id="sidebar-search" class="sidebar-search" type="text" placeholder="Filter history..." />
+        <div id="sessions-list" class="sessions-list"></div>
+      </aside>
+
+      <section id="ide-split" class="ide-split">
+        <!-- Left Pane: Metadata + Code / Problem Statement + Tabbed Test Runner -->
+        <div id="pane-code" class="pane pane-code">
+          <div class="meta-bar">
+            <input id="inp-title" class="meta-input title" type="text" maxlength="160" placeholder="Problem title (e.g., Codeforces 1945C / LeetCode 1)" />
+            <select id="inp-lang" class="meta-select" title="Language"></select>
+            <select id="inp-verdict" class="meta-select" title="Observed Issue / Verdict"></select>
+            <input id="inp-constraints" class="meta-input constraints" type="text" maxlength="255" placeholder="Constraints (e.g., N <= 2e5, 1s)" />
+          </div>
+
+          <div class="workbench-bar">
+            <div class="code-subtabs">
+              <button id="subtab-problem" class="subtab" type="button">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+                <span>1 &middot; Problem</span>
+                <span id="stmt-dot" class="stmt-dot hidden" title="Problem statement added"></span>
+              </button>
+              <button id="subtab-code" class="subtab active" type="button">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+                <span>2 &middot; Code &amp; Test</span>
+              </button>
+            </div>
+            <div class="workbench-right">
+              <select id="template-picker" class="select-compact" title="Insert starter template">
+                <option value="">Template...</option>
+                <option value="cpp_main">C++ main()</option>
+                <option value="cpp_lc">C++ LeetCode Solution</option>
+                <option value="py_script">Python script</option>
+                <option value="py_lc">Python LeetCode Solution</option>
+              </select>
+              <button id="btn-font-dec" class="btn btn-ghost btn-xs" type="button" title="Decrease editor font size">A-</button>
+              <button id="btn-font-inc" class="btn btn-ghost btn-xs" type="button" title="Increase editor font size">A+</button>
+              <button id="btn-word-wrap" class="btn btn-ghost btn-xs" type="button" title="Toggle word wrap">Wrap</button>
+              <button id="btn-copy-code" class="btn btn-ghost btn-xs" type="button" title="Copy editor code to clipboard">Copy</button>
+              <button id="btn-save-session" class="btn btn-ghost btn-xs hidden" type="button" title="Save code and tests without using AI quota">Save</button>
+              <button id="btn-view-first-diff" class="btn btn-ghost btn-xs hidden" type="button" title="Compare current code against initial submission">First Diff</button>
+            </div>
+          </div>
+
+          <div id="flow-guide" class="flow-guide"></div>
+          <div id="lang-mismatch-bar" class="lang-mismatch hidden"></div>
+
+          <div id="panel-code" class="editor-wrap">
+            <div id="code-editor"></div>
+            <textarea id="code-fallback" class="code-fallback hidden" spellcheck="false" placeholder="Paste your C++ or Python code here..."></textarea>
+          </div>
+
+          <div id="panel-problem" class="problem-wrap hidden">
+            <div class="import-bar">
+              <input id="inp-link" class="meta-input" type="url" maxlength="300" placeholder="LeetCode / CodeChef / Codeforces link, or type the statement below" />
+              <button id="btn-import" class="btn btn-secondary btn-xs" type="button">Import</button>
+            </div>
+            <textarea
+              id="inp-statement"
+              maxlength="8000"
+              class="statement-box"
+              placeholder="Paste the full problem statement, LeetCode/Codeforces description, sample I/O, or explain in plain English what your code is supposed to do.&#10;&#10;Tip: Giving the exact rules prevents the coach from guessing."
+            ></textarea>
+            <button id="btn-next-to-code" class="btn btn-primary" type="button">Next: add your code &rarr;</button>
+          </div>
+
+          <div class="editor-statusbar">
+            <span id="editor-status-lang">C++</span>
+            <span id="editor-status-mode" class="status-mode">Standalone</span>
+            <span id="editor-status-cursor">Ln 1, Col 1</span>
+            <span id="editor-status-engine" class="status-right">G++20 / Sandbox</span>
+          </div>
+
+          <!-- Compact Tabbed Test Suite Drawer -->
+          <div id="runner-drawer" class="runner-drawer">
+            <div class="runner-header">
+              <div class="runner-title-group">
+                <button id="btn-toggle-runner" class="btn-link" type="button">&#9662; Test Suite</button>
+                <span id="runner-summary" class="runner-summary">Ready</span>
+              </div>
+              <div class="runner-actions">
+                <button id="btn-expand-runner" class="btn btn-ghost btn-xs" type="button" title="Expand/collapse test drawer">&#8689;</button>
+                <button id="btn-dup-case" class="btn btn-ghost btn-xs" type="button" title="Duplicate current test case">Dup</button>
+                <button id="btn-send-failure" class="btn btn-amber btn-xs hidden" type="button">Send Failure</button>
+                <button id="btn-run-one" class="btn btn-secondary btn-xs" type="button" title="Run only the active test case">Run Case</button>
+                <button id="btn-run-suite" class="btn btn-success btn-xs" type="button" title="Run all test cases (Ctrl+Enter)">&#9654; Run All</button>
+              </div>
+            </div>
+            <div id="solved-banner" class="solved-banner hidden">
+              <span>All test cases passed! Capture this pattern while it is fresh.</span>
+              <div class="solved-actions">
+                <button id="btn-solved-manual-card" class="btn btn-secondary btn-xs" type="button">Manual Card (0 quota)</button>
+                <button id="btn-solved-save-card" class="btn btn-success btn-xs" type="button">AI Extract Card</button>
+              </div>
+            </div>
+            <div id="runner-body" class="runner-body">
+              <div id="compile-error-box" class="compile-error hidden"></div>
+              <div id="tc-tabs" class="tc-tabs"></div>
+              <div id="tc-editor-wrap" class="tc-editor-wrap"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Draggable Resizer -->
+        <div id="pane-resizer" class="pane-resizer" title="Drag to resize panes"></div>
+
+        <!-- Right Pane: 4-Step Hint Ladder + Socratic Coach -->
+        <div id="pane-coach" class="pane pane-coach">
+          <div id="coach-head" class="coach-head hidden">
+            <div class="stepper" id="hint-stepper" role="group" aria-label="Hint level">
+              <button class="step-pill active" data-level="1" type="button" title="Level 1: Conceptual nudge only">
+                <span class="step-num">1</span><span class="step-txt">Nudge</span>
+              </button>
+              <button class="step-pill" data-level="2" type="button" title="Level 2: Narrow down condition &amp; dry-run">
+                <span class="step-num">2</span><span class="step-txt">Trace</span>
+              </button>
+              <button class="step-pill" data-level="3" type="button" title="Level 3: Minimal killer test case (requires code edit + test run)">
+                <span class="step-num">3</span><span class="step-txt">Killer Case</span>
+              </button>
+              <button class="step-pill" data-level="4" type="button" title="Level 4: Minimal buggy vs fixed diff (requires fresh edit + test run)">
+                <span class="step-num">4</span><span class="step-txt">Minimal Fix</span>
+              </button>
+            </div>
+            <div id="unlock-checklist" class="unlock-checklist hidden"></div>
+          </div>
+
+          <div id="chat-feed" class="chat-feed"></div>
+
+          <div class="coach-footer">
+            <div id="audit-chips" class="audit-chips hidden">
+              <button class="chip" type="button" data-prompt="Analyze the time and space complexity of my code against the given constraints.">Complexity</button>
+              <button class="chip" type="button" data-prompt="Give me the smallest tricky edge case that could break my logic without spoiling the fix.">Killer Case</button>
+              <button class="chip" type="button" data-prompt="Help me dry-run my code step-by-step on a tiny input.">Dry-Run</button>
+              <button class="chip" type="button" data-prompt="Check for integer overflow, out-of-bounds indexing, list aliasing, or off-by-one bugs.">Edge / UB Check</button>
+              <button class="chip" type="button" data-prompt="I just updated my code. Check my latest diff and tell me if it fixes the root issue.">Verify Fix</button>
+            </div>
+
+            <div class="coach-controls">
+              <button id="btn-hint-action" class="btn btn-primary" type="button">Get first hint</button>
+              <button id="btn-extract-card" class="btn btn-secondary hidden" type="button">AI Save to Vault</button>
+              <button id="btn-manual-card-coach" class="btn btn-ghost btn-xs hidden" type="button" title="Create Revision Card manually without using AI quota">Manual Card</button>
+            </div>
+
+            <div id="composer-level-pill" class="composer-level-pill hidden">Asking at L1 &middot; Nudge</div>
+            <form id="chat-form" class="chat-composer">
+              <textarea id="chat-input" rows="1" maxlength="3000" placeholder="Share your trace, hypothesis, or ask a question... (Enter to send)"></textarea>
+              <button id="btn-stop-stream" class="btn btn-danger btn-xs hidden" type="button">Stop</button>
+              <button id="btn-send" class="btn btn-primary btn-send" type="submit" aria-label="Send message">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+              </button>
+            </form>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- VIEW 2: REVISION VAULT -->
+    <main id="view-vault" class="view-page hidden">
+      <div class="page-inner">
+        <div class="page-header">
+          <div>
+            <h2>Revision Vault</h2>
+            <p class="page-sub">Spaced-repetition flashcards distilled from your C++ &amp; Python debugging sessions.</p>
+          </div>
+          <div class="toolbar-right">
+            <span id="vault-review-progress" class="quota-pill hidden">Reviewed 0/0 due</span>
+            <button id="btn-new-card" class="btn btn-primary btn-xs" type="button">+ New Card</button>
+            <button id="btn-export-md" class="btn btn-ghost btn-xs" type="button">Export .md</button>
+            <button id="btn-export-csv" class="btn btn-ghost btn-xs" type="button">Anki .csv</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card kpi-amber">
+            <span class="kpi-label">Due Today</span>
+            <strong id="kpi-due" class="kpi-value">0</strong>
+          </div>
+          <div class="kpi-card kpi-indigo">
+            <span class="kpi-label">Total Revision Cards</span>
+            <strong id="kpi-total" class="kpi-value">0</strong>
+          </div>
+          <div class="kpi-card kpi-cyan">
+            <span class="kpi-label">#1 Recurring Trap</span>
+            <strong id="kpi-top-bug" class="kpi-value sm">&mdash;</strong>
+          </div>
+        </div>
+
+        <div class="vault-toolbar">
+          <label class="toggle-pill">
+            <input id="filter-due" type="checkbox" />
+            <span>Due Only</span>
+          </label>
+          <select id="filter-topic" class="select-compact"></select>
+          <select id="filter-bug" class="select-compact"></select>
+          <input id="filter-search" class="input-search" type="text" placeholder="Search title, topic, or contest rule..." />
+        </div>
+
+        <p class="shortcut-hint">
+          Keyboard review: <kbd>&uarr;</kbd><kbd>&darr;</kbd> select card &middot; <kbd>Space</kbd> reveal diff &middot; <kbd>1</kbd> Forgot &middot; <kbd>2</kbd> Shaky &middot; <kbd>3</kbd> Solid
+        </p>
+        <div id="vault-cards" class="vault-cards"></div>
+      </div>
+    </main>
+
+    <!-- VIEW 3: ANALYTICS -->
+    <main id="view-analytics" class="view-page hidden">
+      <div class="page-inner">
+        <div class="page-header">
+          <div>
+            <h2>Debugging Analytics</h2>
+            <p class="page-sub">Identify recurring blind spots across topics, bug classes, and C++ / Python.</p>
+          </div>
+        </div>
+
+        <div id="focus-banner" class="focus-banner"></div>
+
+        <div class="analytics-grid">
+          <div class="chart-card">
+            <h3>Top Bug Categories</h3>
+            <div id="chart-bugs" class="bar-chart"></div>
+          </div>
+          <div class="chart-card">
+            <h3>Most Challenging Topics</h3>
+            <div id="chart-topics" class="bar-chart"></div>
+          </div>
+          <div class="chart-card">
+            <h3>Language Breakdown</h3>
+            <div id="chart-langs" class="bar-chart"></div>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- Revision Card Save / Edit Modal -->
+  <div id="card-modal" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h2 id="card-modal-title">Save Revision Card</h2>
+        <button id="btn-close-card-modal" class="icon-btn" type="button" aria-label="Close card modal">&#10005;</button>
+      </div>
+      <form id="card-form" class="modal-form">
+        <input type="hidden" id="card-edit-id" />
+        <div class="field">
+          <label for="card-title">Problem Title</label>
+          <input id="card-title" type="text" maxlength="160" required />
+        </div>
+        <div class="grid-3">
+          <div class="field"><label for="card-topic">Topic</label><select id="card-topic"></select></div>
+          <div class="field"><label for="card-bug">Bug Category</label><select id="card-bug"></select></div>
+          <div class="field"><label for="card-lang">Language</label><select id="card-lang"></select></div>
+        </div>
+        <div class="grid-2">
+          <div class="field"><label for="card-buggy">Minimal Buggy Snippet</label><textarea id="card-buggy" class="mono" rows="5" maxlength="4000" required></textarea></div>
+          <div class="field"><label for="card-fixed">Minimal Fixed Snippet</label><textarea id="card-fixed" class="mono" rows="5" maxlength="4000" required></textarea></div>
+        </div>
+        <div class="field"><label for="card-killer">Killer Test Case</label><input id="card-killer" type="text" maxlength="1000" required /></div>
+        <div class="field"><label for="card-rule">One-Line Takeaway Rule</label><input id="card-rule" type="text" maxlength="300" required /></div>
+        <div class="grid-2">
+          <div class="field"><label for="card-complexity">Complexity / Perf Note</label><input id="card-complexity" type="text" maxlength="200" /></div>
+          <div id="card-due-wrap" class="field checkbox-field">
+            <label><input id="card-due-today" type="checkbox" /> Mark due today for immediate review</label>
+          </div>
+        </div>
+        <div class="modal-actions">
+          <button id="btn-cancel-card" class="btn btn-ghost" type="button">Cancel</button>
+          <button class="btn btn-primary" type="submit">Save to Vault</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- First-Attempt Diff Modal -->
+  <div id="diff-modal" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h2>Diff vs. Initial Submission</h2>
+        <button id="btn-close-diff-modal" class="icon-btn" type="button" aria-label="Close diff modal">&#10005;</button>
+      </div>
+      <div class="modal-form">
+        <pre id="diff-modal-pre" class="vcard-code"></pre>
+        <div class="modal-actions">
+          <button id="btn-restore-first-code" class="btn btn-amber btn-xs" type="button">Reset Editor to Initial Code</button>
+          <button id="btn-close-diff-btn" class="btn btn-primary btn-xs" type="button">Done</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="settings-modal" class="modal-backdrop hidden">
+    <div class="modal-box sm">
+      <div class="modal-head">
+        <h2>Settings &amp; Export</h2>
+        <button id="btn-close-settings" class="icon-btn" type="button" aria-label="Close settings modal">&#10005;</button>
+      </div>
+      <div class="modal-form">
+        <div class="info-box" id="settings-system-info">Storage: &mdash; &middot; AI Pool: &mdash;</div>
+        <div class="field">
+          <label for="inp-byok">Optional Personal Gemini API Key (BYOK)</label>
+          <input id="inp-byok" type="password" placeholder="AIza... (stored only in this browser tab)" />
+          <small>Get a free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Google AI Studio</a>: sign in, create an API key, paste it here. Only Gemini keys work. Your code is sent to AI providers to generate hints.</small>
+          <small class="help-text">Only needed if you hit your daily free cap. Never stored on the server; cleared on logout.</small>
+        </div>
+        <div class="modal-actions">
+          <button id="btn-clear-byok" class="btn btn-ghost" type="button">Clear Key</button>
+          <button id="btn-save-byok" class="btn btn-primary" type="button">Save Key</button>
+        </div>
+        <hr class="divider" />
+        <div class="export-row">
+          <button id="btn-settings-export-md" class="btn btn-secondary btn-full" type="button">Download Markdown (.md)</button>
+          <button id="btn-settings-export-csv" class="btn btn-secondary btn-full" type="button">Download Anki (.csv)</button>
+        </div>
+        <div id="account-delete-section" class="account-delete-box hidden">
+          <hr class="divider" />
+          <div class="field">
+            <label for="inp-del-pass">Delete Account Permanently</label>
+            <div class="delete-row">
+              <input id="inp-del-pass" type="password" maxlength="128" placeholder="Enter password to confirm" autocomplete="current-password" />
+              <button id="btn-del-account" class="btn btn-danger btn-xs" type="button">Delete Account</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-root" class="toast-root"></div>
+</body>
+</html>
