@@ -1,254 +1,452 @@
-import datetime
+from collections import Counter
+import csv
+from datetime import date, datetime, timedelta, timezone
+import html
+import io
 import json
 import os
+from pathlib import Path
+
 from dotenv import load_dotenv
-from langchain_core.messages import messages_from_dict, messages_to_dict
+from langchain_core.messages import AIMessage, HumanMessage
 from sqlalchemy import (
     Column,
     Date,
     DateTime,
+    Index,
     Integer,
     MetaData,
     String,
     Table,
     Text,
+    and_,
+    case,
     create_engine,
-    desc,
+    delete,
+    event,
     func,
-    insert,
+    inspect,
+    or_,
     select,
+    text,
     update,
 )
-from schemas import RevisionCard
+from sqlalchemy.exc import IntegrityError, OperationalError
+
+from schemas import RevisionCard, normalize_card_dict
 
 load_dotenv()
 
-metadata = MetaData()
-_engine = None
+IS_PROD = os.getenv("ENV", "dev").strip().lower() == "production"
+MAX_SESSIONS_PER_WORKSPACE = 100
+MAX_CARDS_PER_WORKSPACE = 300
+MAX_STORED_MESSAGES = 60
 
-revision_cards = Table(
-    "revision_cards",
+
+def _resolve_db_url() -> tuple[str, bool]:
+    raw = os.getenv("DATABASE_URL", "").strip()
+    if raw.startswith("sqlite:"):
+        if IS_PROD:
+            raise RuntimeError("DATABASE_URL (PostgreSQL) is required when ENV=production.")
+        return raw, False
+    if raw:
+        if raw.startswith("postgres://"):
+            raw = "postgresql+psycopg://" + raw[len("postgres://"):]
+        elif raw.startswith("postgresql://") and "+psycopg" not in raw:
+            raw = "postgresql+psycopg://" + raw[len("postgresql://"):]
+        return raw, True
+
+    if IS_PROD:
+        raise RuntimeError("DATABASE_URL (PostgreSQL) is required when ENV=production.")
+
+    local_path = Path("hintforge.db")
+    try:
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        probe = local_path.parent / ".write_probe"
+        probe.touch()
+        probe.unlink(missing_ok=True)
+        return f"sqlite:///{local_path.as_posix()}", False
+    except OSError:
+        return "sqlite:////tmp/hintforge.db", False
+
+
+DATABASE_URL, IS_POSTGRES = _resolve_db_url()
+
+engine_kwargs = {"future": True}
+if IS_POSTGRES:
+    engine_kwargs.update({"pool_pre_ping": True, "pool_recycle": 280})
+else:
+    engine_kwargs.update({"connect_args": {"check_same_thread": False}})
+
+engine = create_engine(DATABASE_URL, **engine_kwargs)
+
+if not IS_POSTGRES:
+    @event.listens_for(engine, "connect")
+    def _set_sqlite_pragma(dbapi_conn, _conn_record):
+        cursor = dbapi_conn.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL;")
+        cursor.execute("PRAGMA busy_timeout=5000;")
+        cursor.close()
+
+
+metadata = MetaData()
+
+users = Table(
+    "users",
     metadata,
     Column("id", Integer, primary_key=True, autoincrement=True),
-    Column("workspace_id", String(64), nullable=False, index=True),
-    Column("problem_title", String(150), nullable=False),
-    Column("topic", String(50), nullable=False),
-    Column("bug_category", String(50), nullable=False),
-    Column("language", String(20), nullable=False),
-    Column("buggy_snippet", Text, nullable=False),
-    Column("fixed_snippet", Text, nullable=False),
-    Column("killer_test_case", Text, nullable=False),
-    Column("one_line_rule", Text, nullable=False),
-    Column("complexity_note", String(120), nullable=False, default=""),
-    Column("interval_days", Integer, nullable=False, default=1),
-    Column("next_review_date", Date, nullable=False),
-    Column("created_at", DateTime, nullable=False, default=datetime.datetime.utcnow),
+    Column("username", String(60), nullable=False),
+    Column("username_lower", String(60), unique=True, index=True, nullable=False),
+    Column("email", String(160), unique=True, index=True, nullable=False),
+    Column("password_hash", String(255), nullable=False),
+    Column("daily_requests", Integer, nullable=False, default=0),
+    Column("last_request_date", Date, nullable=True),
+    Column("last_request_at", DateTime(timezone=True), nullable=True),
+    Column("created_at", DateTime(timezone=True), nullable=False),
 )
 
 chat_sessions = Table(
     "chat_sessions",
     metadata,
     Column("id", Integer, primary_key=True, autoincrement=True),
-    Column("workspace_id", String(64), nullable=False, index=True),
-    Column("title", String(150), nullable=False),
-    Column("language", String(20), nullable=False),
-    Column("code_snippet", Text, nullable=False),
+    Column("workspace_id", String(64), nullable=False),
+    Column("title", String(160), nullable=False),
+    Column("language", String(32), nullable=False, default="C++"),
+    Column("verdict", String(64), nullable=False, default="Wrong Output / WA"),
     Column("constraints", String(255), nullable=False, default=""),
-    Column("verdict", String(50), nullable=False, default="Wrong Answer"),
+    Column("problem_statement", Text, nullable=False, default=""),
+    Column("code_snippet", Text, nullable=False, default=""),
+    Column("test_cases_json", Text, nullable=False, default="[]"),
     Column("hint_level", Integer, nullable=False, default=1),
-    Column("messages_json", Text, nullable=False),
-    Column("updated_at", DateTime, nullable=False, default=datetime.datetime.utcnow),
+    Column("messages_json", Text, nullable=False, default="[]"),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    Index("ix_sessions_ws_updated", "workspace_id", "updated_at"),
+)
+
+revision_cards = Table(
+    "revision_cards",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("workspace_id", String(64), nullable=False),
+    Column("problem_title", String(160), nullable=False),
+    Column("topic", String(64), nullable=False),
+    Column("bug_category", String(64), nullable=False),
+    Column("language", String(32), nullable=False),
+    Column("buggy_snippet", Text, nullable=False),
+    Column("fixed_snippet", Text, nullable=False),
+    Column("killer_test_case", Text, nullable=False),
+    Column("one_line_rule", Text, nullable=False),
+    Column("complexity_note", String(200), nullable=False, default=""),
+    Column("interval_days", Integer, nullable=False, default=1),
+    Column("next_review_date", Date, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Index("ix_cards_ws_review", "workspace_id", "next_review_date"),
+)
+
+rate_limits = Table(
+    "rate_limits",
+    metadata,
+    Column("bucket_key", String(160), primary_key=True),
+    Column("window_start", DateTime(timezone=True), nullable=False),
+    Column("count", Integer, nullable=False, default=0),
+    Column("last_at", DateTime(timezone=True), nullable=False),
 )
 
 
-def _resolve_database_url() -> str:
-    url = os.getenv("DATABASE_URL", "").strip()
-    if not url:
-        try:
-            import streamlit as st
-            url = st.secrets.get("DATABASE_URL", "").strip()
-        except Exception:
-            url = ""
-    if not url:
-        return "sqlite:///hintforge.db"
-    if url.startswith("postgresql://"):
-        url = url.replace("postgresql://", "postgresql+psycopg://", 1)
-    return url
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
-def get_engine():
-    global _engine
-    if _engine is None:
-        url = _resolve_database_url()
-        _engine = create_engine(url, pool_pre_ping=True)
-    return _engine
+def utc_today() -> date:
+    return utc_now().date()
+
+
+def _as_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
 def get_db_label() -> str:
-    url = _resolve_database_url()
-    return "SQLite" if url.startswith("sqlite") else "Neon Postgres"
+    return "PostgreSQL" if IS_POSTGRES else "SQLite (WAL Local)"
 
 
 def init_db() -> None:
-    metadata.create_all(get_engine())
+    metadata.create_all(engine)
+    insp = inspect(engine)
+    if "chat_sessions" in insp.get_table_names():
+        existing = {c["name"] for c in insp.get_columns("chat_sessions")}
+        migrations = [
+            ("problem_statement", "TEXT NOT NULL DEFAULT ''"),
+            ("test_cases_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ]
+        for col_name, col_def in migrations:
+            if col_name not in existing:
+                stmt = (
+                    f"ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS {col_name} {col_def}"
+                    if IS_POSTGRES
+                    else f"ALTER TABLE chat_sessions ADD COLUMN {col_name} {col_def}"
+                )
+                try:
+                    with engine.begin() as conn:
+                        conn.execute(text(stmt))
+                except OperationalError:
+                    pass
 
 
-def save_card(workspace_id: str, card: RevisionCard, due_today: bool = False) -> int:
-    today = datetime.date.today()
-    if due_today:
-        next_date = today
-    else:
-        next_date = today + datetime.timedelta(days=1)
-
-    with get_engine().begin() as conn:
-        stmt = insert(revision_cards).values(
-            workspace_id=workspace_id,
-            **card.model_dump(),
-            interval_days=1,
-            next_review_date=next_date,
-            created_at=datetime.datetime.utcnow(),
-        )
-        result = conn.execute(stmt)
-        return result.inserted_primary_key[0]
+def check_db_ready() -> bool:
+    with engine.connect() as conn:
+        conn.execute(text("SELECT 1"))
+    return True
 
 
-def seed_demo_workspace(workspace_id: str = "demo") -> None:
-    with get_engine().connect() as conn:
-        count = conn.execute(
-            select(func.count())
-            .select_from(revision_cards)
-            .where(revision_cards.c.workspace_id == workspace_id)
-        ).scalar_one()
+def consume_rate_limit(
+    bucket_key: str,
+    max_requests: int,
+    window_seconds: int,
+    cooldown_seconds: int = 0,
+) -> tuple[bool, str, dict]:
+    now = utc_now()
+    for _attempt in range(2):
+        try:
+            with engine.begin() as conn:
+                # A no-op write first: takes the row lock (Postgres) or write lock (SQLite),
+                # so the read below cannot be stale when two requests arrive together.
+                conn.execute(
+                    update(rate_limits)
+                    .where(rate_limits.c.bucket_key == bucket_key)
+                    .values(count=rate_limits.c.count)
+                )
+                row = conn.execute(select(rate_limits).where(rate_limits.c.bucket_key == bucket_key)).mappings().first()
+                if row is None:
+                    conn.execute(
+                        rate_limits.insert().values(
+                            bucket_key=bucket_key, window_start=now, count=1, last_at=now
+                        )
+                    )
+                    return True, "", {"used": 1, "limit": max_requests, "remaining": max(0, max_requests - 1)}
 
-    if count > 0:
-        return
+                win_start = _as_utc(row["window_start"])
+                last_at = _as_utc(row["last_at"])
+                expired = (now - win_start).total_seconds() >= window_seconds
 
-    starter_cards = [
-        RevisionCard(
-            problem_title="Upper Bound Binary Search",
-            topic="Binary Search",
-            bug_category="Infinite Loop",
-            language="C++",
-            buggy_snippet="while (l < r) {\n    int mid = l + (r - l) / 2;\n    if (ok(mid)) l = mid;\n    else r = mid - 1;\n}",
-            fixed_snippet="while (l < r) {\n    int mid = l + (r - l + 1) / 2;\n    if (ok(mid)) l = mid;\n    else r = mid - 1;\n}",
-            killer_test_case="l = 0, r = 1, ok(0) = true, ok(1) = false",
-            one_line_rule="When assigning l = mid, bias mid upward with (l + r + 1) / 2 to avoid getting stuck at l.",
-            complexity_note="O(log N) time, O(1) space",
-        ),
-        RevisionCard(
-            problem_title="Fast & Slow Pointer Cycle Detection",
-            topic="Linked List",
-            bug_category="Segfault / Pointer",
-            language="C",
-            buggy_snippet="while (fast->next != NULL) {\n    slow = slow->next;\n    fast = fast->next->next;\n}",
-            fixed_snippet="while (fast != NULL && fast->next != NULL) {\n    slow = slow->next;\n    fast = fast->next->next;\n}",
-            killer_test_case="Even-length list: 1 -> 2 -> NULL (fast becomes NULL before checking fast->next)",
-            one_line_rule="Always check fast != NULL before dereferencing fast->next in two-step pointer loops.",
-            complexity_note="O(N) time, O(1) space",
-        ),
-    ]
+                if not expired and cooldown_seconds > 0 and (now - last_at).total_seconds() < cooldown_seconds:
+                    used = row["count"]
+                    return False, f"Slow down — wait {cooldown_seconds}s between requests.", {
+                        "used": used, "limit": max_requests, "remaining": max(0, max_requests - used),
+                    }
 
-    for card in starter_cards:
-        save_card(workspace_id, card, due_today=True)
+                if expired:
+                    conn.execute(
+                        update(rate_limits)
+                        .where(rate_limits.c.bucket_key == bucket_key)
+                        .values(window_start=now, count=1, last_at=now)
+                    )
+                    return True, "", {"used": 1, "limit": max_requests, "remaining": max(0, max_requests - 1)}
 
+                if row["count"] >= max_requests:
+                    return False, "Rate limit reached. Please try again later.", {
+                        "used": row["count"], "limit": max_requests, "remaining": 0,
+                    }
 
-def get_cards(
-    workspace_id: str,
-    due_only: bool = False,
-    topic: str = "All",
-    bug_category: str = "All",
-    search: str = "",
-) -> list[dict]:
-    stmt = select(revision_cards).where(revision_cards.c.workspace_id == workspace_id)
-
-    if due_only:
-        stmt = stmt.where(revision_cards.c.next_review_date <= datetime.date.today())
-    if topic and topic != "All":
-        stmt = stmt.where(revision_cards.c.topic == topic)
-    if bug_category and bug_category != "All":
-        stmt = stmt.where(revision_cards.c.bug_category == bug_category)
-    if search.strip():
-        pattern = f"%{search.strip()}%"
-        stmt = stmt.where(
-            revision_cards.c.problem_title.ilike(pattern)
-            | revision_cards.c.one_line_rule.ilike(pattern)
-            | revision_cards.c.topic.ilike(pattern)
-        )
-
-    stmt = stmt.order_by(
-        revision_cards.c.next_review_date.asc(),
-        revision_cards.c.id.desc(),
-    )
-
-    with get_engine().connect() as conn:
-        rows = conn.execute(stmt).mappings().all()
-        return [dict(r) for r in rows]
+                new_count = row["count"] + 1
+                conn.execute(
+                    update(rate_limits)
+                    .where(rate_limits.c.bucket_key == bucket_key)
+                    .values(count=new_count, last_at=now)
+                )
+                return True, "", {"used": new_count, "limit": max_requests, "remaining": max(0, max_requests - new_count)}
+        except IntegrityError:
+            continue
+    return False, "Rate limit busy. Please retry.", {"used": max_requests, "limit": max_requests, "remaining": 0}
 
 
-def get_vault_stats(workspace_id: str) -> dict:
-    today = datetime.date.today()
-
-    with get_engine().connect() as conn:
-        total = conn.execute(
-            select(func.count())
-            .select_from(revision_cards)
-            .where(revision_cards.c.workspace_id == workspace_id)
-        ).scalar_one()
-
-        due_today = conn.execute(
-            select(func.count())
-            .select_from(revision_cards)
-            .where(revision_cards.c.workspace_id == workspace_id)
-            .where(revision_cards.c.next_review_date <= today)
-        ).scalar_one()
-
-        top_row = conn.execute(
-            select(revision_cards.c.bug_category, func.count().label("cnt"))
-            .where(revision_cards.c.workspace_id == workspace_id)
-            .group_by(revision_cards.c.bug_category)
-            .order_by(desc("cnt"))
-            .limit(1)
-        ).first()
-
-    if top_row:
-        top_bug = (top_row[0], top_row[1])
-    else:
-        top_bug = ("None yet", 0)
-
-    return {
-        "due_today": due_today,
-        "total": total,
-        "top_bug": top_bug,
-    }
+def get_rate_limit_status(bucket_key: str, max_requests: int, window_seconds: int) -> dict:
+    now = utc_now()
+    with engine.connect() as conn:
+        row = conn.execute(select(rate_limits).where(rate_limits.c.bucket_key == bucket_key)).mappings().first()
+    if not row or (now - _as_utc(row["window_start"])).total_seconds() >= window_seconds:
+        return {"used": 0, "limit": max_requests, "remaining": max_requests}
+    used = row["count"]
+    return {"used": used, "limit": max_requests, "remaining": max(0, max_requests - used)}
 
 
-def update_review_schedule(card_id: int, rating: str) -> datetime.date:
-    with get_engine().begin() as conn:
-        current_interval = conn.execute(
-            select(revision_cards.c.interval_days).where(revision_cards.c.id == card_id)
-        ).scalar_one()
-
-        if rating == "forgot":
-            new_interval = 1
-        elif rating == "shaky":
-            new_interval = 3
-        else:
-            if current_interval < 7:
-                new_interval = 7
-            elif current_interval < 14:
-                new_interval = 14
-            else:
-                new_interval = 30
-
-        next_date = datetime.date.today() + datetime.timedelta(days=new_interval)
-
+def refund_rate_limit(bucket_key: str) -> None:
+    with engine.begin() as conn:
         conn.execute(
-            update(revision_cards)
-            .where(revision_cards.c.id == card_id)
-            .values(interval_days=new_interval, next_review_date=next_date)
+            update(rate_limits)
+            .where(and_(rate_limits.c.bucket_key == bucket_key, rate_limits.c.count > 0))
+            .values(count=rate_limits.c.count - 1)
         )
 
-    return next_date
+
+def purge_stale_rate_limits(max_age_hours: int = 48) -> None:
+    cutoff = utc_now() - timedelta(hours=max_age_hours)
+    with engine.begin() as conn:
+        conn.execute(delete(rate_limits).where(rate_limits.c.last_at < cutoff))
+
+
+def purge_expired_demo_workspaces(max_age_hours: int = 24) -> None:
+    cutoff = utc_now() - timedelta(hours=max_age_hours)
+    with engine.begin() as conn:
+        conn.execute(
+            delete(chat_sessions).where(
+                and_(chat_sessions.c.workspace_id.like("demo_%"), chat_sessions.c.updated_at < cutoff)
+            )
+        )
+        conn.execute(
+            delete(revision_cards).where(
+                and_(revision_cards.c.workspace_id.like("demo_%"), revision_cards.c.created_at < cutoff)
+            )
+        )
+
+
+def create_user(username: str, email: str, password_hash: str) -> dict:
+    clean_user = username.strip()
+    clean_email = email.strip().lower()
+    with engine.begin() as conn:
+        res = conn.execute(
+            users.insert().values(
+                username=clean_user,
+                username_lower=clean_user.lower(),
+                email=clean_email,
+                password_hash=password_hash,
+                daily_requests=0,
+                created_at=utc_now(),
+            )
+        )
+        uid = res.inserted_primary_key[0]
+    return {"id": uid, "username": clean_user, "email": clean_email}
+
+
+def get_user_by_email(email: str) -> dict | None:
+    with engine.connect() as conn:
+        row = conn.execute(select(users).where(users.c.email == email.strip().lower())).mappings().first()
+    return dict(row) if row else None
+
+
+def get_user_by_username(username: str) -> dict | None:
+    with engine.connect() as conn:
+        row = conn.execute(
+            select(users).where(users.c.username_lower == username.strip().lower())
+        ).mappings().first()
+    return dict(row) if row else None
+
+
+def get_user_by_id(user_id: int) -> dict | None:
+    with engine.connect() as conn:
+        row = conn.execute(select(users).where(users.c.id == user_id)).mappings().first()
+    return dict(row) if row else None
+
+
+def get_quota_status(
+    user_id: int,
+    is_demo: bool,
+    demo_bucket: str,
+    daily_limit: int = 20,
+    demo_limit: int = 8,
+) -> dict:
+    if is_demo:
+        return get_rate_limit_status(demo_bucket, demo_limit, 86400)
+    user = get_user_by_id(user_id)
+    if not user:
+        return {"used": 0, "limit": daily_limit, "remaining": daily_limit}
+    used = user["daily_requests"] if user["last_request_date"] == utc_today() else 0
+    return {"used": used, "limit": daily_limit, "remaining": max(0, daily_limit - used)}
+
+
+def check_and_consume_quota(
+    user_id: int,
+    is_demo: bool,
+    demo_bucket: str,
+    daily_limit: int = 20,
+    demo_limit: int = 8,
+    cooldown_sec: int = 3,
+) -> tuple[bool, str, dict]:
+    if is_demo:
+        return consume_rate_limit(demo_bucket, demo_limit, 86400, cooldown_seconds=cooldown_sec)
+
+    today = utc_today()
+    now = utc_now()
+    cooldown_cutoff = now - timedelta(seconds=cooldown_sec)
+
+    with engine.begin() as conn:
+        res = conn.execute(
+            update(users)
+            .where(
+                and_(
+                    users.c.id == user_id,
+                    or_(users.c.last_request_at.is_(None), users.c.last_request_at <= cooldown_cutoff),
+                    or_(
+                        users.c.last_request_date.is_(None),
+                        users.c.last_request_date != today,
+                        users.c.daily_requests < daily_limit,
+                    ),
+                )
+            )
+            .values(
+                daily_requests=case(
+                    (users.c.last_request_date == today, users.c.daily_requests + 1),
+                    else_=1,
+                ),
+                last_request_date=today,
+                last_request_at=now,
+            )
+        )
+        row = conn.execute(select(users).where(users.c.id == user_id)).mappings().first()
+
+    if not row:
+        return False, "User not found.", {"used": 0, "limit": daily_limit, "remaining": 0}
+
+    used = row["daily_requests"] if row["last_request_date"] == today else 0
+    quota = {"used": used, "limit": daily_limit, "remaining": max(0, daily_limit - used)}
+
+    if res.rowcount == 0:
+        last_at = _as_utc(row["last_request_at"])
+        if last_at and (now - last_at).total_seconds() < cooldown_sec:
+            return False, f"Please wait {cooldown_sec}s before sending another prompt.", quota
+        return False, f"Daily limit reached ({daily_limit}/{daily_limit}). Add your own Gemini key in Settings or try tomorrow.", quota
+
+    return True, "", quota
+
+
+def refund_quota(user_id: int, is_demo: bool, demo_bucket: str) -> None:
+    if is_demo:
+        refund_rate_limit(demo_bucket)
+        return
+    with engine.begin() as conn:
+        conn.execute(
+            update(users)
+            .where(
+                and_(
+                    users.c.id == user_id,
+                    users.c.last_request_date == utc_today(),
+                    users.c.daily_requests > 0,
+                )
+            )
+            .values(daily_requests=users.c.daily_requests - 1)
+        )
+
+
+def _serialize_messages(messages: list) -> str:
+    data = []
+    for m in messages:
+        role = "user" if getattr(m, "type", "") == "human" else "assistant"
+        data.append({"role": role, "content": str(getattr(m, "content", ""))})
+    return json.dumps(data[-MAX_STORED_MESSAGES:])
+
+
+def _deserialize_messages(raw: str) -> list:
+    try:
+        items = json.loads(raw or "[]")
+    except json.JSONDecodeError:
+        return []
+    return [
+        HumanMessage(content=str(i.get("content", "")))
+        if i.get("role") == "user"
+        else AIMessage(content=str(i.get("content", "")))
+        for i in items
+    ]
 
 
 def save_session(
@@ -261,106 +459,350 @@ def save_session(
     hint_level: int,
     messages: list,
     session_id: int | None = None,
+    problem_statement: str = "",
+    test_cases: list[dict] | None = None,
 ) -> int:
-    now = datetime.datetime.utcnow()
-    messages_json = json.dumps(messages_to_dict(messages))
+    now = utc_now()
+    msg_json = _serialize_messages(messages)
+    tc_json = json.dumps(test_cases if test_cases is not None else [])
 
-    with get_engine().begin() as conn:
+    with engine.begin() as conn:
         if session_id is not None:
-            conn.execute(
+            res = conn.execute(
                 update(chat_sessions)
-                .where(
-                    chat_sessions.c.id == session_id,
-                    chat_sessions.c.workspace_id == workspace_id,
-                )
+                .where(and_(chat_sessions.c.id == session_id, chat_sessions.c.workspace_id == workspace_id))
                 .values(
                     title=title,
                     language=language,
-                    code_snippet=code_snippet,
-                    constraints=constraints,
                     verdict=verdict,
+                    constraints=constraints,
+                    problem_statement=problem_statement,
+                    code_snippet=code_snippet,
+                    test_cases_json=tc_json,
                     hint_level=hint_level,
-                    messages_json=messages_json,
+                    messages_json=msg_json,
                     updated_at=now,
                 )
             )
-            return session_id
+            if res.rowcount > 0:
+                return session_id
 
-        result = conn.execute(
-            insert(chat_sessions).values(
+        count = conn.execute(
+            select(func.count()).select_from(chat_sessions).where(chat_sessions.c.workspace_id == workspace_id)
+        ).scalar_one()
+        if count >= MAX_SESSIONS_PER_WORKSPACE:
+            raise ValueError(f"Session limit reached ({MAX_SESSIONS_PER_WORKSPACE}). Delete an old session first.")
+
+        res = conn.execute(
+            chat_sessions.insert().values(
                 workspace_id=workspace_id,
                 title=title,
                 language=language,
-                code_snippet=code_snippet,
-                constraints=constraints,
                 verdict=verdict,
+                constraints=constraints,
+                problem_statement=problem_statement,
+                code_snippet=code_snippet,
+                test_cases_json=tc_json,
                 hint_level=hint_level,
-                messages_json=messages_json,
+                messages_json=msg_json,
                 updated_at=now,
             )
         )
-        return result.inserted_primary_key[0]
+        return res.inserted_primary_key[0]
 
 
-def list_sessions(workspace_id: str, limit: int = 20) -> list[dict]:
-    stmt = (
-        select(
-            chat_sessions.c.id,
-            chat_sessions.c.title,
-            chat_sessions.c.language,
-            chat_sessions.c.verdict,
-            chat_sessions.c.hint_level,
-            chat_sessions.c.updated_at,
+def replace_session_messages(workspace_id: str, session_id: int, expected: list, messages: list) -> bool:
+    """Compare-and-swap: write only if nobody changed or deleted the session since `expected` was stored."""
+    with engine.begin() as conn:
+        res = conn.execute(
+            update(chat_sessions)
+            .where(
+                and_(
+                    chat_sessions.c.id == session_id,
+                    chat_sessions.c.workspace_id == workspace_id,
+                    chat_sessions.c.messages_json == _serialize_messages(expected),
+                )
+            )
+            .values(messages_json=_serialize_messages(messages), updated_at=utc_now())
         )
-        .where(chat_sessions.c.workspace_id == workspace_id)
-        .order_by(chat_sessions.c.updated_at.desc(), chat_sessions.c.id.desc())
-        .limit(limit)
-    )
-
-    with get_engine().connect() as conn:
-        rows = conn.execute(stmt).mappings().all()
-        return [dict(r) for r in rows]
+    return res.rowcount > 0
 
 
-def load_session(session_id: int) -> dict | None:
-    stmt = select(chat_sessions).where(chat_sessions.c.id == session_id)
+def list_sessions(workspace_id: str, limit: int = 25) -> list[dict]:
+    with engine.connect() as conn:
+        rows = conn.execute(
+            select(
+                chat_sessions.c.id,
+                chat_sessions.c.title,
+                chat_sessions.c.language,
+                chat_sessions.c.hint_level,
+                chat_sessions.c.updated_at,
+            )
+            .where(chat_sessions.c.workspace_id == workspace_id)
+            .order_by(chat_sessions.c.updated_at.desc())
+            .limit(limit)
+        ).mappings().all()
+    return [dict(r) for r in rows]
 
-    with get_engine().connect() as conn:
-        row = conn.execute(stmt).mappings().first()
 
-    if row is None:
+def load_session(workspace_id: str, session_id: int) -> dict | None:
+    with engine.connect() as conn:
+        row = conn.execute(
+            select(chat_sessions).where(
+                and_(chat_sessions.c.id == session_id, chat_sessions.c.workspace_id == workspace_id)
+            )
+        ).mappings().first()
+    if not row:
         return None
-
     data = dict(row)
-    data["messages"] = messages_from_dict(json.loads(data["messages_json"]))
+    data["messages"] = _deserialize_messages(data.pop("messages_json", "[]"))
+    try:
+        data["test_cases"] = json.loads(data.pop("test_cases_json", "[]") or "[]")
+    except json.JSONDecodeError:
+        data["test_cases"] = []
     return data
+
+
+def delete_session(workspace_id: str, session_id: int) -> bool:
+    with engine.begin() as conn:
+        res = conn.execute(
+            delete(chat_sessions).where(
+                and_(chat_sessions.c.id == session_id, chat_sessions.c.workspace_id == workspace_id)
+            )
+        )
+    return res.rowcount > 0
+
+
+def save_card(workspace_id: str, card: RevisionCard, due_today: bool = False) -> int:
+    today = utc_today()
+    next_rev = today if due_today else today + timedelta(days=1)
+    with engine.begin() as conn:
+        count = conn.execute(
+            select(func.count()).select_from(revision_cards).where(revision_cards.c.workspace_id == workspace_id)
+        ).scalar_one()
+        if count >= MAX_CARDS_PER_WORKSPACE:
+            raise ValueError(f"Vault limit reached ({MAX_CARDS_PER_WORKSPACE} cards). Delete old cards first.")
+
+        res = conn.execute(
+            revision_cards.insert().values(
+                workspace_id=workspace_id,
+                problem_title=card.problem_title,
+                topic=card.topic,
+                bug_category=card.bug_category,
+                language=card.language,
+                buggy_snippet=card.buggy_snippet,
+                fixed_snippet=card.fixed_snippet,
+                killer_test_case=card.killer_test_case,
+                one_line_rule=card.one_line_rule,
+                complexity_note=card.complexity_note,
+                interval_days=1,
+                next_review_date=next_rev,
+                created_at=utc_now(),
+            )
+        )
+        return res.inserted_primary_key[0]
+
+
+def seed_demo_workspace(workspace_id: str) -> None:
+    with engine.connect() as conn:
+        existing = conn.execute(
+            select(func.count()).select_from(revision_cards).where(revision_cards.c.workspace_id == workspace_id)
+        ).scalar_one()
+    if existing > 0:
+        return
+    starter = [
+        RevisionCard(
+            problem_title="Upper Bound Binary Search",
+            topic="Binary Search",
+            bug_category="Infinite Loop",
+            language="C++",
+            buggy_snippet="int mid = l + (r - l) / 2;\nif (a[mid] <= target) l = mid;",
+            fixed_snippet="int mid = l + (r - l + 1) / 2;\nif (a[mid] <= target) l = mid;",
+            killer_test_case="n=2, target=5, a=[5, 10]",
+            one_line_rule="When updating l = mid, round mid UP with (r - l + 1) / 2.",
+            complexity_note="O(log N) time, O(1) space",
+        ),
+        RevisionCard(
+            problem_title="Prefix Sum Range Queries",
+            topic="Arrays & Strings",
+            bug_category="Integer Overflow / Precision",
+            language="C++",
+            buggy_snippet="vector<int> pref(n + 1, 0);",
+            fixed_snippet="vector<long long> pref(n + 1, 0);",
+            killer_test_case="n=3, a=[1e9, 1e9, 1e9]",
+            one_line_rule="Prefix sums over 1e5 x 1e9 reach 1e14 — always use 64-bit long long.",
+            complexity_note="O(N) build, O(1) query",
+        ),
+    ]
+    for card in starter:
+        save_card(workspace_id, card, due_today=True)
+
+
+def get_cards(
+    workspace_id: str,
+    due_only: bool = False,
+    topic: str = "All",
+    bug_category: str = "All",
+    search: str = "",
+) -> list[dict]:
+    conds = [revision_cards.c.workspace_id == workspace_id]
+    if due_only:
+        conds.append(revision_cards.c.next_review_date <= utc_today())
+    if topic and topic != "All":
+        conds.append(revision_cards.c.topic == topic)
+    if bug_category and bug_category != "All":
+        conds.append(revision_cards.c.bug_category == bug_category)
+    if search.strip():
+        escaped = search.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pat = f"%{escaped}%"
+        conds.append(
+            or_(
+                revision_cards.c.problem_title.ilike(pat, escape="\\"),
+                revision_cards.c.one_line_rule.ilike(pat, escape="\\"),
+                revision_cards.c.topic.ilike(pat, escape="\\"),
+            )
+        )
+
+    with engine.connect() as conn:
+        rows = conn.execute(
+            select(revision_cards)
+            .where(and_(*conds))
+            .order_by(revision_cards.c.next_review_date.asc(), revision_cards.c.id.desc())
+        ).mappings().all()
+    return [normalize_card_dict(dict(r)) for r in rows]
+
+
+def get_vault_stats(workspace_id: str) -> dict:
+    cards = get_cards(workspace_id)
+    today = utc_today()
+    due_today = sum(1 for c in cards if c["next_review_date"] <= today)
+    counts = Counter(c["bug_category"] for c in cards)
+    top_bug = counts.most_common(1)[0] if counts else ("None yet", 0)
+    return {"total": len(cards), "due_today": due_today, "top_bug": top_bug}
+
+
+def update_card(workspace_id: str, card_id: int, card: RevisionCard) -> bool:
+    with engine.begin() as conn:
+        res = conn.execute(
+            update(revision_cards)
+            .where(and_(revision_cards.c.id == card_id, revision_cards.c.workspace_id == workspace_id))
+            .values(
+                problem_title=card.problem_title,
+                topic=card.topic,
+                bug_category=card.bug_category,
+                language=card.language,
+                buggy_snippet=card.buggy_snippet,
+                fixed_snippet=card.fixed_snippet,
+                killer_test_case=card.killer_test_case,
+                one_line_rule=card.one_line_rule,
+                complexity_note=card.complexity_note,
+            )
+        )
+    return res.rowcount > 0
+
+
+def delete_card(workspace_id: str, card_id: int) -> bool:
+    with engine.begin() as conn:
+        res = conn.execute(
+            delete(revision_cards).where(
+                and_(revision_cards.c.id == card_id, revision_cards.c.workspace_id == workspace_id)
+            )
+        )
+    return res.rowcount > 0
+
+
+def update_review_schedule(workspace_id: str, card_id: int, rating: str) -> date | None:
+    today = utc_today()
+    with engine.begin() as conn:
+        row = conn.execute(
+            select(revision_cards.c.interval_days, revision_cards.c.next_review_date).where(
+                and_(revision_cards.c.id == card_id, revision_cards.c.workspace_id == workspace_id)
+            )
+        ).mappings().first()
+        if not row:
+            return None
+
+        cur_interval = row["interval_days"]
+        is_early = row["next_review_date"] > today
+
+        if rating == "forgot":
+            new_interval = 1
+        elif rating == "shaky":
+            new_interval = 3 if not is_early else min(cur_interval, 3)
+        else:  # solid
+            new_interval = cur_interval if is_early else max(7, min(cur_interval * 2, 180))
+
+        next_date = today + timedelta(days=new_interval)
+        conn.execute(
+            update(revision_cards)
+            .where(and_(revision_cards.c.id == card_id, revision_cards.c.workspace_id == workspace_id))
+            .values(interval_days=new_interval, next_review_date=next_date)
+        )
+    return next_date
+
+
+def get_bug_analytics(workspace_id: str) -> dict:
+    cards = get_cards(workspace_id)
+    stats = get_vault_stats(workspace_id)
+    bug_counts = Counter(c["bug_category"] for c in cards)
+    topic_counts = Counter(c["topic"] for c in cards)
+    lang_counts = Counter(c["language"] for c in cards)
+
+    top_bug = bug_counts.most_common(1)[0][0] if bug_counts else None
+    top_topic = topic_counts.most_common(1)[0][0] if topic_counts else None
+    focus_tip = (
+        f"Your #1 recurring trap is {top_bug} (most often in {top_topic}). Dry-run boundary values before submitting."
+        if top_bug and top_topic
+        else "Save Revision Cards after debugging sessions to unlock personalized bug pattern insights."
+    )
+    return {
+        "total_cards": stats["total"],
+        "due_today": stats["due_today"],
+        "by_bug_category": [{"label": k, "count": v} for k, v in bug_counts.most_common()],
+        "by_topic": [{"label": k, "count": v} for k, v in topic_counts.most_common()],
+        "by_language": [{"label": k, "count": v} for k, v in lang_counts.most_common()],
+        "focus_tip": focus_tip,
+    }
+
+
+def _csv_safe(val: str) -> str:
+    if val and val[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + val
+    return val
+
+
+def export_cards_csv(workspace_id: str) -> str:
+    cards = get_cards(workspace_id)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["Front", "Back"])
+    for c in cards:
+        title = _csv_safe(html.escape(c["problem_title"]))
+        front = (
+            f"<b>[{html.escape(c['topic'])} · {html.escape(c['language'])}] {title}</b><br><br>"
+            f"Buggy Code:<pre><code>{html.escape(c['buggy_snippet'])}</code></pre>"
+            f"Killer Case: <code>{html.escape(c['killer_test_case'])}</code>"
+        )
+        back = (
+            f"<b>Bug:</b> {html.escape(c['bug_category'])}<br>"
+            f"<b>Rule:</b> {_csv_safe(html.escape(c['one_line_rule']))}<br>"
+            f"<b>Complexity:</b> {html.escape(c['complexity_note'])}<br><br>"
+            f"Fixed Code:<pre><code>{html.escape(c['fixed_snippet'])}</code></pre>"
+        )
+        writer.writerow([_csv_safe(front), _csv_safe(back)])
+    return buf.getvalue()
 
 
 def export_cards_markdown(workspace_id: str) -> str:
     cards = get_cards(workspace_id)
-    if not cards:
-        return "# HintForge Revision Vault\n\nNo revision cards saved yet.\n"
-
-    lang_map = {
-        "C++": "cpp",
-        "C": "c",
-        "Python": "python",
-    }
-
-    sections = [f"# HintForge Revision Vault ({workspace_id})\n"]
-
-    for card in cards:
-        fence = lang_map.get(card["language"], "")
-        block = (
-            f"## {card['problem_title']}\n"
-            f"- **Topic:** {card['topic']} | **Bug:** {card['bug_category']} | **Language:** {card['language']}\n"
-            f"- **Next Review:** {card['next_review_date']} (interval: {card['interval_days']}d)\n"
-            f"- **Rule:** {card['one_line_rule']}\n"
-            f"- **Killer Test Case:** `{card['killer_test_case']}`\n"
-            f"- **Complexity:** {card['complexity_note']}\n\n"
-            f"**Buggy Snippet**\n```{fence}\n{card['buggy_snippet']}\n```\n\n"
-            f"**Fixed Snippet**\n```{fence}\n{card['fixed_snippet']}\n```\n"
+    lines = [f"# HintForge Revision Vault ({workspace_id})\n"]
+    for c in cards:
+        lines.append(
+            f"## {c['problem_title']} ({c['topic']} · {c['bug_category']} · {c['language']})\n"
+            f"- **Rule:** {c['one_line_rule']}\n"
+            f"- **Killer Case:** `{c['killer_test_case']}`\n"
+            f"- **Complexity:** {c['complexity_note'] or 'N/A'}\n\n"
+            f"### Buggy\n```\n{c['buggy_snippet']}\n```\n"
+            f"### Fixed\n```\n{c['fixed_snippet']}\n```\n---\n"
         )
-        sections.append(block)
-
-    return "\n---\n\n".join(sections)
+    return "\n".join(lines)
