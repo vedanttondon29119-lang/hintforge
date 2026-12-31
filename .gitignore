@@ -1,6 +1,6 @@
-.venv/
+*.db
+*.db-*
 __pycache__/
-*.pyc
 .env
-.streamlit/secrets.toml
-hintforge.db
+.venv/
+.pytest_cache/
