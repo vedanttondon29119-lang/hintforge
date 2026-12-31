@@ -1,4 +1,6 @@
 from datetime import timedelta
+import hashlib
+import hmac
 import os
 import secrets
 import threading
@@ -18,9 +20,14 @@ IS_PROD = os.getenv("ENV", "dev").strip().lower() == "production"
 ALGORITHM = "HS256"
 COOKIE_NAME = "hintforge_token"
 ACCESS_TOKEN_EXPIRE_DAYS = 7
-COOKIE_SAMESITE = os.getenv("COOKIE_SAMESITE", "lax").strip().lower()
+
+_raw_samesite = os.getenv("COOKIE_SAMESITE", "lax").strip().lower()
+COOKIE_SAMESITE = _raw_samesite if _raw_samesite in ("lax", "strict", "none") else "lax"
 TRUSTED_PROXY_HEADER = os.getenv("TRUSTED_PROXY_HEADER", "").strip().lower()
-TRUSTED_PROXY_COUNT = int(os.getenv("TRUSTED_PROXY_COUNT", "1" if IS_PROD else "0"))
+try:
+    TRUSTED_PROXY_COUNT = max(0, int(os.getenv("TRUSTED_PROXY_COUNT", "1" if IS_PROD else "0").strip()))
+except ValueError:
+    TRUSTED_PROXY_COUNT = 1 if IS_PROD else 0
 
 _raw_secret = os.getenv("JWT_SECRET_KEY", "").strip()
 if IS_PROD and len(_raw_secret) < 32:
@@ -33,6 +40,12 @@ SECRET_KEY = _raw_secret
 _password_hash = PasswordHash.recommended()
 _argon2_semaphore = threading.Semaphore(2)
 DUMMY_ARGON2_HASH = _password_hash.hash("hintforge-dummy-timing-shield-2026")
+_HEX_CHARS = frozenset("0123456789abcdef")
+
+
+def _pwd_fingerprint(password_hash: str) -> str:
+    """Short keyed fingerprint of the stored password hash; changes on password reset."""
+    return hmac.new(SECRET_KEY.encode(), password_hash.encode(), hashlib.sha256).hexdigest()[:16]
 
 
 def hash_password(plain_password: str) -> str:
@@ -65,7 +78,11 @@ def get_client_ip(request: Request) -> str:
     return request.client.host if request.client else "127.0.0.1"
 
 
-def create_access_token(subject: str, expires_days: int = ACCESS_TOKEN_EXPIRE_DAYS) -> str:
+def create_access_token(
+    subject: str,
+    expires_days: int = ACCESS_TOKEN_EXPIRE_DAYS,
+    pwd_hash: str | None = None,
+) -> str:
     now = utc_now()
     payload = {
         "sub": str(subject),
@@ -73,6 +90,8 @@ def create_access_token(subject: str, expires_days: int = ACCESS_TOKEN_EXPIRE_DA
         "iat": now,
         "exp": now + timedelta(days=expires_days),
     }
+    if pwd_hash is not None:
+        payload["pwv"] = _pwd_fingerprint(pwd_hash)
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
 
@@ -86,25 +105,31 @@ def decode_access_token(token: str) -> dict:
         ) from exc
 
 
+def _cookie_is_secure(request: Request | None = None) -> bool:
+    if IS_PROD or COOKIE_SAMESITE == "none":
+        return True
+    if request is not None and request.headers.get("x-forwarded-proto", "").lower() == "https":
+        return True
+    return False
+
+
 def set_auth_cookie(response: Response, request: Request, token: str) -> None:
-    is_https = IS_PROD or COOKIE_SAMESITE == "none" or request.headers.get("x-forwarded-proto", "").lower() == "https"
     response.set_cookie(
         key=COOKIE_NAME,
         value=token,
         httponly=True,
-        secure=is_https,
+        secure=_cookie_is_secure(request),
         samesite=COOKIE_SAMESITE,
         max_age=ACCESS_TOKEN_EXPIRE_DAYS * 24 * 3600,
         path="/",
     )
 
 
-def clear_auth_cookie(response: Response) -> None:
-    # Attributes must match set_auth_cookie, or a SameSite=None cookie is not cleared cross-site.
+def clear_auth_cookie(response: Response, request: Request | None = None) -> None:
     response.delete_cookie(
         key=COOKIE_NAME,
         path="/",
-        secure=IS_PROD or COOKIE_SAMESITE == "none",
+        secure=_cookie_is_secure(request),
         httponly=True,
         samesite=COOKIE_SAMESITE,
     )
@@ -119,7 +144,7 @@ def get_current_user(request: Request) -> dict:
     sub = str(payload.get("sub", ""))
     jti = str(payload.get("jti", ""))
 
-    if sub.startswith("demo_") and len(sub) == 13:
+    if sub.startswith("demo_") and len(sub) == 13 and all(c in _HEX_CHARS for c in sub[5:]):
         return {
             "id": 0,
             "username": "demo",
@@ -137,6 +162,14 @@ def get_current_user(request: Request) -> dict:
     user = get_user_by_id(user_id)
     if not user:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User account not found.")
+
+    pwv = payload.get("pwv")
+    expected_pwv = _pwd_fingerprint(user["password_hash"])
+    if not isinstance(pwv, str) or not hmac.compare_digest(pwv, expected_pwv):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session invalidated. Please sign in again.",
+        )
 
     return {
         "id": user["id"],
