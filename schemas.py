@@ -39,7 +39,7 @@ BugCategoryType = Literal[
     "Other",
 ]
 
-LanguageType = Literal["C++", "C", "Python", "Java", "JavaScript", "Other"]
+LanguageType = Literal["C++", "Python"]
 
 VERDICTS: list[str] = [
     "Wrong Output / WA",
@@ -70,7 +70,7 @@ class RevisionCard(BaseModel):
     )
     topic: TopicType = Field(description="Primary algorithm, data structure, or programming topic")
     bug_category: BugCategoryType = Field(description="Root-cause category of the mistake")
-    language: LanguageType = Field(description="Programming language of the buggy code")
+    language: LanguageType = Field(description="Programming language of the buggy code (C++ or Python)")
     buggy_snippet: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)] = Field(
         description="Minimal 2-12 line buggy code excerpt without boilerplate"
     )
@@ -88,6 +88,17 @@ class RevisionCard(BaseModel):
     )
 
 
+def normalize_language(lang: str | None) -> str:
+    """Map any legacy or alias language label cleanly onto C++ or Python."""
+    raw = str(lang or "").strip()
+    if raw in LANGUAGES:
+        return raw
+    low = raw.lower()
+    if low in ("py", "python", "python3", "py3"):
+        return "Python"
+    return "C++"
+
+
 def normalize_card_dict(row: dict) -> dict:
     """Map legacy DB enum labels cleanly onto current canonical literals."""
     out = dict(row)
@@ -99,6 +110,5 @@ def normalize_card_dict(row: dict) -> dict:
 
     if out.get("topic") not in TOPICS:
         out["topic"] = "General / Other"
-    if out.get("language") not in LANGUAGES:
-        out["language"] = "Other"
+    out["language"] = normalize_language(out.get("language"))
     return out
