@@ -19,9 +19,13 @@ if os.environ.get("TEST_DATABASE_URL"):
 import pytest
 
 
+import pytest
+
+
 @pytest.fixture(autouse=True)
 def _isolate_test_quotas(monkeypatch):
     """Keep quota/rate-limit logic active while removing the 3s wall-clock cooldown in tests."""
+    from sqlalchemy import inspect
     import server
     from storage import db
 
@@ -41,6 +45,7 @@ def _isolate_test_quotas(monkeypatch):
     monkeypatch.setattr(server, "check_and_consume_quota", _no_cooldown_check)
 
     with db.engine.begin() as conn:
+        existing = set(inspect(conn).get_table_names())
         for name, tbl in db.metadata.tables.items():
-            if "rate" in name:
+            if "rate" in name and name in existing:
                 conn.execute(tbl.delete())
