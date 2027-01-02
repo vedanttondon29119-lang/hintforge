@@ -24,6 +24,7 @@ from sqlalchemy import (
     case,
     create_engine,
     delete,
+    desc,
     event,
     func,
     inspect,
@@ -984,3 +985,76 @@ def delete_account(user_id: int) -> None:
             )
         )
         conn.execute(delete(users).where(users.c.id == user_id))
+
+def get_mistake_weaknesses(workspace_id: str, limit: int = 8) -> list[dict]:
+    """Aggregate recurring (topic, bug_category) weaknesses from Revision Vault cards."""
+    cols = revision_cards.c
+
+    struggle_parts = [func.count(cols.id) * 1.0]
+    if "lapses" in cols:
+        struggle_parts.append(func.coalesce(func.sum(cols.lapses), 0) * 1.5)
+    if "interval_days" in cols:
+        struggle_parts.append(
+            func.sum(case((cols.interval_days <= 1, 1), else_=0)) * 0.75
+        )
+    if "ease_factor" in cols:
+        struggle_parts.append(
+            func.sum(case((cols.ease_factor < 2.2, 1), else_=0)) * 0.5
+        )
+
+    struggle_expr = struggle_parts[0]
+    for part in struggle_parts[1:]:
+        struggle_expr = struggle_expr + part
+
+    stmt = (
+        select(
+            cols.topic,
+            cols.bug_category,
+            func.count(cols.id).label("card_count"),
+            struggle_expr.label("struggle_score"),
+        )
+        .where(cols.workspace_id == workspace_id)
+        .group_by(cols.topic, cols.bug_category)
+        .order_by(desc("struggle_score"), desc("card_count"))
+        .limit(limit)
+    )
+
+    with engine.connect() as conn:
+        rows = conn.execute(stmt).mappings().all()
+        if not rows:
+            return []
+
+        ctx_cols = [cols.topic, cols.bug_category, cols.problem_title, cols.one_line_rule]
+        has_lang = "language" in cols
+        if has_lang:
+            ctx_cols.append(cols.language)
+
+        ctx_rows = conn.execute(
+            select(*ctx_cols)
+            .where(cols.workspace_id == workspace_id)
+            .limit(200)
+        ).mappings().all()
+
+    ctx_map: dict[tuple[str, str], list[str]] = {}
+    lang_map: dict[tuple[str, str], str] = {}
+    for r in ctx_rows:
+        key = (r["topic"] or "", r["bug_category"] or "")
+        ctx_map.setdefault(key, []).append(
+            f"{r['problem_title'] or ''} {r['one_line_rule'] or ''}"
+        )
+        if has_lang and r.get("language") and key not in lang_map:
+            lang_map[key] = r["language"]
+
+    return [
+        {
+            "topic": r["topic"] or "General",
+            "bug_category": r["bug_category"] or "Logic / Edge Case",
+            "card_count": int(r["card_count"]),
+            "struggle_score": float(r["struggle_score"] or r["card_count"]),
+            "context_text": " ".join(
+                ctx_map.get((r["topic"] or "", r["bug_category"] or ""), [])[:10]
+            ),
+            "language": lang_map.get((r["topic"] or "", r["bug_category"] or ""), ""),
+        }
+        for r in rows
+    ]

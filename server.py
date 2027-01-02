@@ -86,6 +86,9 @@ from storage.db import (
     update_session_workspace,
 )
 
+from resources import match_lectures_for_weaknesses
+from storage.db import get_mistake_weaknesses
+
 logging.basicConfig(level=logging.INFO, format='{"ts":"%(asctime)s","level":"%(levelname)s","msg":%(message)s}')
 logger = logging.getLogger("hintforge")
 
@@ -856,6 +859,19 @@ def api_review_card(card_id: int, req: ReviewRequest, user: dict = Depends(get_c
 @app.get("/api/analytics")
 def api_analytics(user: dict = Depends(get_current_user)):
     return get_bug_analytics(user["workspace_id"])
+
+@app.get("/api/recommendations")
+def api_recommendations(
+    limit: int = 5,
+    user: dict = Depends(get_current_user),
+):
+    safe_limit = max(1, min(limit, 8))
+    weaknesses = get_mistake_weaknesses(user["workspace_id"], limit=safe_limit + 3)
+    items = match_lectures_for_weaknesses(weaknesses, limit=safe_limit)
+    return {
+        "recommendations": items,
+        "weakness_count": len(weaknesses),
+    }
 
 
 @app.get("/api/vault/export")

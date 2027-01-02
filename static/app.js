@@ -1867,8 +1867,61 @@ if __name__ == "__main__":
       .join("");
   }
 
+  async function loadRecommendations() {
+    const container = $("recommendations-list");
+    if (!container) return;
+    container.replaceChildren();
+
+    try {
+      const data = await api("/api/recommendations?limit=5");
+      const items = Array.isArray(data.recommendations) ? data.recommendations : [];
+
+      if (!items.length) {
+        const empty = document.createElement("p");
+        empty.className = "rec-meta";
+        empty.textContent = "Save a few Revision Cards to unlock targeted lecture recommendations.";
+        container.appendChild(empty);
+        return;
+      }
+
+      for (const item of items) {
+        if (typeof item.url !== "string" || !item.url.startsWith("https://")) continue;
+
+        const card = document.createElement("article");
+        card.className = "rec-card";
+
+        const meta = document.createElement("div");
+        meta.className = "rec-meta";
+        meta.textContent = `${item.topic} \u00b7 ${item.bug_category} (${item.card_count} card${item.card_count === 1 ? "" : "s"})`;
+
+        const link = document.createElement("a");
+        link.className = "rec-title";
+        link.href = item.url;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = item.title;
+
+        const channel = document.createElement("div");
+        channel.className = "rec-meta";
+        channel.textContent = item.channel;
+
+        const why = document.createElement("p");
+        why.className = "rec-why";
+        why.textContent = item.why;
+
+        card.append(meta, link, channel, why);
+        container.appendChild(card);
+      }
+    } catch (err) {
+      console.warn("Failed to load lecture recommendations", err);
+    }
+  }
+
   async function loadAnalytics() {
-    const data = await api("/api/analytics");
+    const [data] = await Promise.all([
+      api("/api/analytics"),
+      loadRecommendations(),
+    ]);
     $("focus-banner").innerHTML = `<strong>Focus Recommendation:</strong> ${esc(data.focus_tip)}`;
     renderBarChart("chart-bugs", data.by_bug_category);
     renderBarChart("chart-topics", data.by_topic);

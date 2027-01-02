@@ -246,3 +246,66 @@ def test_password_reset_revokes_cookie_and_demo_migration(client):
             .values(password_hash=hash_password("newpassword456"))
         )
     assert client.get("/api/auth/me").status_code == 401
+
+def test_recommendations_api_and_multi_history(client):
+    _demo_login(client)
+    cards = [
+        {
+            "problem_title": "Search in Rotated Sorted Array",
+            "topic": "Binary Search",
+            "bug_category": "Off-by-One / Boundary",
+            "language": "Python",
+            "buggy_snippet": "if nums[lo] < nums[mid]:",
+            "fixed_snippet": "if nums[lo] <= nums[mid]:",
+            "killer_test_case": "[3, 1], target = 1",
+            "one_line_rule": "Use nums[lo] <= nums[mid] for rotated sorted half.",
+            "complexity_note": "O(log N)",
+        },
+        {
+            "problem_title": "Subarray Sum Equals K",
+            "topic": "Two Pointers / Sliding Window",
+            "bug_category": "Logic / Edge Case",
+            "language": "Python",
+            "buggy_snippet": "while cur > k:",
+            "fixed_snippet": "ans += seen.get(cur - k, 0)",
+            "killer_test_case": "[-1, -1, 1], k = 0",
+            "one_line_rule": "Negative numbers break sliding window; use prefix sum + hashmap.",
+            "complexity_note": "O(N)",
+        },
+    ]
+    for card in cards:
+        r = client.post("/api/cards", headers=CSRF, json={"card": card, "due_today": False})
+        assert r.status_code in (200, 201), r.text
+
+    rec_res = client.get("/api/recommendations")
+    assert rec_res.status_code == 200
+    recs = rec_res.json()["recommendations"]
+    assert len(recs) >= 2
+    titles = " | ".join(item["title"] for item in recs)
+    assert "Rotated Sorted Array" in titles
+    assert "Subarray Sum Equals K" in titles
+    assert all(item["url"].startswith("https://www.youtube.com/watch?v=") for item in recs)
+
+
+def test_recommendations_precision_abstains_on_unknown_topic():
+    from resources import match_lectures_for_weaknesses
+
+    r_overflow = match_lectures_for_weaknesses([{
+        "topic": "Binary Search",
+        "bug_category": "Integer Overflow / Precision",
+        "card_count": 1,
+        "struggle_score": 2.5,
+        "context_text": "TRICOIN 1000000000 mid*(mid+1)/2 needs long long overflow",
+        "language": "C++",
+    }])
+    assert len(r_overflow) == 1 and "Overflow" in r_overflow[0]["title"]
+
+    r_unknown = match_lectures_for_weaknesses([{
+        "topic": "Quantum Compiler Design",
+        "bug_category": "Logic / Edge Case",
+        "card_count": 3,
+        "struggle_score": 5.0,
+        "context_text": "register allocation coloring interference",
+        "language": "C++",
+    }])
+    assert r_unknown == []
